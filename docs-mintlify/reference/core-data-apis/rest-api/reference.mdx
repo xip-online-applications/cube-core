@@ -1555,7 +1555,9 @@ curl \
 ### `/readyz`
 
 Reports if the deployment has successfully started. To do so, it will try to test
-the connection to the _default_ [data source][ref-datasources].
+the connection to the _default_ [data source][ref-datasources]. Set
+[`CUBEJS_HEALTH_CHECK_CONNECTIONS`][ref-env-health-check-connections] to `false`
+to skip this test.
 
 Example of a successful request:
 
@@ -1594,7 +1596,8 @@ Keep-Alive: timeout=5
 ### `/livez`
 
 Reports if the deployment is still healthy. This is confirmed by testing any
-existing connections to data sources.
+existing connections to data sources, unless
+[`CUBEJS_HEALTH_CHECK_CONNECTIONS`][ref-env-health-check-connections] is `false`.
 
 Example of a successful response:
 
@@ -1633,6 +1636,7 @@ Keep-Alive: timeout=5
 [ref-recipes-data-blending]: /docs/data-modeling/concepts/data-blending#data-blending
 [ref-rest-api]: /reference/core-data-apis/rest-api
 [ref-basepath]: /reference/core-data-apis/rest-api#base-path
+[ref-env-health-check-connections]: /reference/configuration/environment-variables#cubejs_health_check_connections
 [ref-datasources]: /admin/connect-to-data/multiple-data-sources
 [ref-sql-api]: /reference/core-data-apis/sql-api
 [ref-rest-api]: /reference/core-data-apis/rest-api

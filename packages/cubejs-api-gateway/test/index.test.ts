@@ -2434,6 +2434,57 @@ describe('API Gateway', () => {
       expect(dataSourceStorage.$testConnectionsDone).toEqual(true);
       expect(dataSourceStorage.$testOrchestratorConnectionsDone).toEqual(false);
     });
+
+    describe('without connection tests', () => {
+      class AdapterApiUnhealthyMock extends AdapterApiMock {
+        public async testConnection(): Promise<never[]> {
+          this.$testConnectionsDone = true;
+
+          throw new Error('It\'s expected exception for testing');
+        }
+      }
+
+      class DataSourceStorageUnhealthyMock extends DataSourceStorageMock {
+        public async testConnections(): Promise<never[]> {
+          this.$testConnectionsDone = true;
+
+          throw new Error('It\'s expected exception for testing');
+        }
+      }
+
+      beforeEach(() => {
+        process.env.CUBEJS_HEALTH_CHECK_CONNECTIONS = 'false';
+      });
+
+      afterEach(() => {
+        delete process.env.CUBEJS_HEALTH_CHECK_CONNECTIONS;
+      });
+
+      test('readyz reports healthy without testing the data source', async () => {
+        const { app, adapterApi } = await createApiGateway(new AdapterApiUnhealthyMock());
+
+        const res = await request(app)
+          .get('/readyz')
+          .expect(200);
+
+        expect(res.body).toMatchObject({ health: 'HEALTH' });
+        expect(adapterApi.$testConnectionsDone).toEqual(false);
+      });
+
+      test('livez reports healthy without testing the data sources', async () => {
+        const { app, dataSourceStorage } = await createApiGateway(
+          new AdapterApiMock(),
+          new DataSourceStorageUnhealthyMock()
+        );
+
+        const res = await request(app)
+          .get('/livez')
+          .expect(200);
+
+        expect(res.body).toMatchObject({ health: 'HEALTH' });
+        expect(dataSourceStorage.$testConnectionsDone).toEqual(false);
+      });
+    });
   });
 
   describe('/v1/cubesql', () => {
