@@ -577,6 +577,9 @@ const variables: Record<string, (...args: any) => any> = {
   compilerMultiTenantSharing: () => get('CUBEJS_COMPILER_MULTI_TENANT_SHARING')
     .default('false')
     .asBoolStrict(),
+  compilerBackgroundRecompile: () => get('CUBEJS_COMPILER_BACKGROUND_RECOMPILE')
+    .default('false')
+    .asBoolStrict(),
   nativeSqlPlanner: () => {
     const explicitlySet = process.env.CUBEJS_TESSERACT_SQL_PLANNER !== undefined;
     const enabled = get('CUBEJS_TESSERACT_SQL_PLANNER').default('true').asBool();

@@ -187,6 +187,24 @@ CLI (the `cubejs-cli` npm package) is deprecated in favor of the
 | --------------- | ---------------------- | --------------------- |
 | `true`, `false` | `false`                | `false`               |
 
+## `CUBEJS_COMPILER_BACKGROUND_RECOMPILE`
+
+If `true`, a changed [`schema_version`](/reference/configuration/config#schema_version)
+no longer makes requests wait for the data model to recompile. Each API instance
+keeps serving the data model it has compiled while the new version compiles in
+the background, and switches once that compile succeeds. If it fails, the
+previous data model stays in use and the new version is retried after 30
+seconds. Requests on an instance can therefore use the previous data model for
+as long as the compile takes.
+
+The first compile of a data model on an instance, or after it was evicted from
+the compiler cache, still makes requests wait. While a version compiles, the
+instance holds both data models in memory.
+
+| Possible Values  | Default in Development | Default in Production |
+| ---------------- | ---------------------- | --------------------- |
+| `true`, `false`  | `false`                | `false`               |
+
 ## `CUBEJS_COMPILER_CACHE_SIZE`
 
 The maximum number of compiled data models to keep in the in-memory compiler

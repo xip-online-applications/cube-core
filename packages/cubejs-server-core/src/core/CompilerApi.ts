@@ -58,6 +58,12 @@ export interface CompilerApiOptions {
    * for the caches and the compiler alike. Defaults to CUBEJS_COMPILER_MULTI_TENANT_SHARING.
    */
   multiTenantSharing?: boolean;
+  /**
+   * When the schema version changes and a model is already compiled, keep serving it while the
+   * new version compiles in the background, and switch only once that compile succeeds.
+   * Defaults to CUBEJS_COMPILER_BACKGROUND_RECOMPILE.
+   */
+  backgroundRecompile?: boolean;
   externalDialectClass?: typeof BaseQuery;
   externalDbType?: string;
   devServer?: boolean;
@@ -160,6 +166,23 @@ export class CompilerApi {
 
   protected compilerVersion?: string;
 
+  /** Whether `compilers` has resolved for `compilerVersion`, i.e. can be served while a newer version compiles. */
+  protected compilersReady: boolean = false;
+
+  protected readonly backgroundRecompile: boolean;
+
+  /** A newer version compiling next to the served one, when `backgroundRecompile` is on. */
+  protected pendingCompilers?: Promise<Compilers>;
+
+  protected pendingCompilerVersion?: string;
+
+  /** The last version a background compile failed for, retried only after `backgroundRecompileRetryMs`. */
+  protected failedCompilerVersion?: string;
+
+  protected failedCompilerAt: number = 0;
+
+  protected readonly backgroundRecompileRetryMs: number = 30 * 1000;
+
   protected queryFactory?: QueryFactory;
 
   /**
@@ -200,6 +223,7 @@ export class CompilerApi {
       updateAgeOnGet: options.updateCompilerCacheKeepAlive
     };
     this.multiTenantSharing = options.multiTenantSharing ?? getEnv('compilerMultiTenantSharing');
+    this.backgroundRecompile = options.backgroundRecompile ?? getEnv('compilerBackgroundRecompile');
     if (this.multiTenantSharing) {
       // Owned by the process (and purged by it), not by this app: dispose() leaves them alone
       ({ compiledScriptCache: this.compiledScriptCache, compiledYamlCache: this.compiledYamlCache } = getSharedCompilerCaches({
@@ -245,6 +269,10 @@ export class CompilerApi {
     // several awaits. Clearing the version makes its next getCompilers()
     // recompile rather than hand back the proxy, which throws on `.then`.
     this.compilerVersion = undefined;
+    this.compilersReady = false;
+    // A background compile that finishes after this must not install its model.
+    this.pendingCompilers = undefined;
+    this.pendingCompilerVersion = undefined;
   }
 
   public setGraphQLSchema(compilerId: string, schema: GraphQLSchema): void {
@@ -282,15 +310,109 @@ export class CompilerApi {
       compilerVersion += `_${crypto.createHash('md5').update(JSON.stringify(files)).digest('hex')}`;
     }
 
-    if (!this.compilers || this.compilerVersion !== compilerVersion) {
-      this.compilers = this.compileSchema(compilerVersion, options.requestId).catch(e => {
-        this.compilers = undefined;
-        throw e;
-      });
-      this.compilerVersion = compilerVersion;
+    if (this.compilers && this.compilerVersion === compilerVersion) {
+      return this.compilers;
     }
 
+    if (this.backgroundRecompile && this.compilers && this.compilersReady) {
+      this.recompileInBackground(compilerVersion, options.requestId);
+      return this.compilers;
+    }
+
+    // The previous model, if any, is dropped here: counting it would let the budget
+    // walk evict this entry while the compile that replaces it is still running.
+    this.memberCount = 0;
+    this.compilersReady = false;
+    const compiling: Promise<Compilers> = this.compileSchema(compilerVersion, options.requestId).then(
+      (compilers) => {
+        if (this.compilers === compiling) {
+          this.compilersReady = true;
+        }
+        return compilers;
+      },
+      (e) => {
+        // A failed compile that a newer one already superseded leaves that one alone.
+        if (this.compilers === compiling) {
+          this.compilers = undefined;
+        }
+        throw e;
+      }
+    );
+    this.compilers = compiling;
+    this.compilerVersion = compilerVersion;
+
     return this.compilers;
+  }
+
+  /**
+   * Compiles `compilerVersion` next to the served model and swaps it in once it succeeds.
+   * Requests keep the served model meanwhile, and keep it if the compile fails: a broken
+   * version never replaces a working one. One compile runs at a time; a version that
+   * changes again meanwhile is picked up by the first request after this one lands.
+   */
+  protected recompileInBackground(compilerVersion: string, requestId?: string): void {
+    if (this.pendingCompilers) {
+      return;
+    }
+
+    if (
+      this.failedCompilerVersion === compilerVersion &&
+      Date.now() - this.failedCompilerAt < this.backgroundRecompileRetryMs
+    ) {
+      return;
+    }
+
+    const servedVersion = this.compilerVersion;
+    const pending = this.compileSchema(compilerVersion, requestId, { background: true });
+    this.pendingCompilers = pending;
+    this.pendingCompilerVersion = compilerVersion;
+
+    pending.then(
+      (compilers) => {
+        // Disposed meanwhile
+        if (this.pendingCompilers !== pending) {
+          return;
+        }
+        this.pendingCompilers = undefined;
+        this.pendingCompilerVersion = undefined;
+        this.failedCompilerVersion = undefined;
+
+        // A blocking compile took over meanwhile (the served model failed or was dropped)
+        if (this.compilerVersion !== servedVersion || !this.compilersReady) {
+          return;
+        }
+
+        this.compilers = pending;
+        this.compilerVersion = compilerVersion;
+        this.activateCompilers(compilers, requestId);
+      },
+      () => {
+        if (this.pendingCompilers !== pending) {
+          return;
+        }
+        // compileSchema has logged the error; the served model stays.
+        this.pendingCompilers = undefined;
+        this.pendingCompilerVersion = undefined;
+        this.failedCompilerVersion = compilerVersion;
+        this.failedCompilerAt = Date.now();
+      }
+    );
+  }
+
+  /** Makes `compilers`, the model `compilerVersion` now names, the one this entry holds. */
+  protected activateCompilers(compilers: Compilers, requestId?: string): void {
+    this.queryFactory = this.queryFactories.get(compilers);
+    this.memberCount = CompilerApi.countMembers(compilers);
+
+    // Housekeeping for other entries: if it fails, this compile still stands.
+    try {
+      this.options.onCompiled?.();
+    } catch (e: any) {
+      this.logger('Compiler cache member budget pass failed', {
+        requestId,
+        error: (e.stack || e).toString(),
+      });
+    }
   }
 
   /**
@@ -317,17 +439,18 @@ export class CompilerApi {
       + Object.keys(cube.segments || {}).length, 0);
   }
 
-  public async compileSchema(compilerVersion: string, requestId?: string): Promise<Compilers> {
+  public async compileSchema(
+    compilerVersion: string,
+    requestId?: string,
+    { background = false }: { background?: boolean } = {}
+  ): Promise<Compilers> {
     const startCompilingTime = new Date().getTime();
-
-    // A recompile replaces `compilers` with the new promise, so the previous
-    // model is no longer held here -- and counting it would let the budget walk
-    // evict this entry while the compile it would throw away is still running.
-    this.memberCount = 0;
 
     try {
       this.logger(this.compilers ? 'Recompiling schema' : 'Compiling schema', {
+        level: 'info',
         version: compilerVersion,
+        background,
         requestId
       });
 
@@ -342,26 +465,18 @@ export class CompilerApi {
         compiledJinjaCache: this.compiledJinjaCache,
         compiledYamlCache: this.compiledYamlCache,
       });
-      this.queryFactory = await this.createQueryFactory(compilers);
-      this.queryFactories.set(compilers, this.queryFactory);
+      this.queryFactories.set(compilers, await this.createQueryFactory(compilers));
       // A compile that a newer version superseded, or that finished on an
-      // evicted instance, no longer describes what this entry holds.
-      if (this.compilerVersion === compilerVersion) {
-        this.memberCount = CompilerApi.countMembers(compilers);
-
-        // Housekeeping for other entries: if it fails, this compile still stands.
-        try {
-          this.options.onCompiled?.();
-        } catch (e: any) {
-          this.logger('Compiler cache member budget pass failed', {
-            requestId,
-            error: (e.stack || e).toString(),
-          });
-        }
+      // evicted instance, no longer describes what this entry holds. A background
+      // compile is activated by its caller, once it swaps the model in.
+      if (!background && this.compilerVersion === compilerVersion) {
+        this.activateCompilers(compilers, requestId);
       }
 
       this.logger('Compiling schema completed', {
+        level: 'info',
         version: compilerVersion,
+        background,
         requestId,
         duration: ((new Date()).getTime() - startCompilingTime),
       });
@@ -370,6 +485,7 @@ export class CompilerApi {
     } catch (e: any) {
       this.logger('Compiling schema error', {
         version: compilerVersion,
+        background,
         requestId,
         duration: ((new Date()).getTime() - startCompilingTime),
         error: (e.stack || e).toString()
