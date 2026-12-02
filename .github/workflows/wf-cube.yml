@@ -12,7 +12,7 @@ env:
 
 jobs:
   build-and-push-image:
-    name: Build Latest - TransAI Cube
+    name: Build Latest - TransAI Cube (Postgres only)
     runs-on: ubuntu-latest
 
     permissions:
@@ -24,13 +24,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      - name: Copy yarn.lock file
-        run: cp yarn.lock packages/cubejs-docker
       - name: Build & push
         uses: xip-online-applications/gha-workflow-templates/ghcr-build-push@main
         with:
           repository: '${{ github.repository }}/cube-api'
           tag: ${{ env.tag }}
           context: ./
-          dockerfile: ./packages/cubejs-docker/dev.Dockerfile
+          dockerfile: ./packages/cubejs-docker/postgres.Dockerfile
           target: final
