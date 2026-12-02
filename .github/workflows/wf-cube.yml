@@ -34,3 +34,25 @@ jobs:
           context: ./
           dockerfile: ./packages/cubejs-docker/dev.Dockerfile
           target: final
+
+  build-and-push-postgres-image:
+    name: Build Latest - TransAI Cube (Postgres only)
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build & push
+        uses: xip-online-applications/gha-workflow-templates/ghcr-build-push@main
+        with:
+          repository: '${{ github.repository }}/cube-api'
+          tag: 'transcube-pg-${{ github.sha }}'
+          context: ./
+          dockerfile: ./packages/cubejs-docker/postgres.Dockerfile
+          target: final

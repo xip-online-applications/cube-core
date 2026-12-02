@@ -36,3 +36,5 @@ rust/cubestore/target/
 **/tsconfig.tsbuildinfo
 # Other
 packages/cubejs-server-core/playground/
+# Local Rust build output (rust/cubestore/target is covered above)
+rust/**/target
