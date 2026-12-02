@@ -1417,6 +1417,21 @@ downloading Cube Store.
 | ------------------ | ---------------------- | --------------------- |
 | A valid GitHub PAT | `false`                | `false`               |
 
+## `CUBEJS_HEALTH_CHECK_CONNECTIONS`
+
+If `true`, the [`/readyz`][ref-api-readyz] and [`/livez`][ref-api-livez]
+endpoints test the connections to data sources and Cube Store. If `false`, they
+only report that the API instance responds, so an outage of a data source or
+Cube Store doesn't make orchestrators such as Kubernetes restart every API
+instance or take all of them out of the load balancer at once.
+
+| Possible Values   | Default in Development | Default in Production |
+| ----------------- | ---------------------- | --------------------- |
+| `true`, `false`   | `true`                 | `true`                |
+
+[ref-api-readyz]: /reference/core-data-apis/rest-api/reference#readyz
+[ref-api-livez]: /reference/core-data-apis/rest-api/reference#livez
+
 ## `CUBEJS_JDBC_BATCH_SIZE`
 
 The number of rows that JDBC-based drivers, e.g., [Databricks][ref-config-db-databricks],

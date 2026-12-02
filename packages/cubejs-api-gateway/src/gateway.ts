@@ -3997,7 +3997,7 @@ class ApiGateway {
   protected readiness: RequestHandler = async (req, res) => {
     let health: 'HEALTH' | 'DOWN' = 'HEALTH';
 
-    if (this.standalone) {
+    if (this.standalone && getEnv('healthCheckConnections')) {
       try {
         const orchestratorApi = await this.adapterApi({} as any);
 
@@ -4015,6 +4015,10 @@ class ApiGateway {
   };
 
   protected liveness: RequestHandler = async (req, res) => {
+    if (!getEnv('healthCheckConnections')) {
+      return this.healthResponse(res, 'HEALTH');
+    }
+
     let health: 'HEALTH' | 'DOWN' = 'HEALTH';
 
     try {

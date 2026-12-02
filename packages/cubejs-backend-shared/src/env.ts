@@ -510,6 +510,13 @@ const variables: Record<string, (...args: any) => any> = {
     .asBoolStrict(),
   gracefulShutdown: () => get('CUBEJS_GRACEFUL_SHUTDOWN')
     .asIntPositive(),
+  /**
+   * Whether `/readyz` and `/livez` test the connections to the data sources and
+   * Cube Store. Without it they only report that the process answers.
+   */
+  healthCheckConnections: () => get('CUBEJS_HEALTH_CHECK_CONNECTIONS')
+    .default('true')
+    .asBoolStrict(),
   dockerImageVersion: () => get('CUBEJS_DOCKER_IMAGE_VERSION')
     .asString(),
   concurrency: ({
