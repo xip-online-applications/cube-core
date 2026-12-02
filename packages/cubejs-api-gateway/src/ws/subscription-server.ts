@@ -11,7 +11,7 @@ import { CubejsHandlerError } from '../cubejs-handler-error';
 import { Endpoint, endpointForWsMethod } from '../query-completion-logger';
 import {
   authMessageSchema,
-  unsubscribeMessageSchema,
+  rewriteLegacyUnsubscribe,
   methodMessageSchema,
   validateMessageId,
   WsMessage,
@@ -159,16 +159,7 @@ export class SubscriptionServer {
       return result.data;
     }
 
-    if ('unsubscribe' in message) {
-      const result = unsubscribeMessageSchema.safeParse(message);
-      if (!result.success) {
-        throw new CubejsHandlerError(400, 'Invalid unsubscribe message format', this.mapZodError(result.error));
-      }
-
-      return result.data;
-    }
-
-    const result = methodMessageSchema.safeParse(message);
+    const result = methodMessageSchema.safeParse(rewriteLegacyUnsubscribe(message));
     if (!result.success) {
       throw new CubejsHandlerError(400, 'Invalid message format', this.mapZodError(result.error));
     }
@@ -227,11 +218,6 @@ export class SubscriptionServer {
           await this.sendMessage(connectionId, { handshake: true });
         });
 
-        return;
-      }
-
-      if ('unsubscribe' in message) {
-        await this.unsubscribe(connectionId, message.unsubscribe);
         return;
       }
 
