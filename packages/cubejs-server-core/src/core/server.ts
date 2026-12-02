@@ -43,7 +43,7 @@ import type { Request as ApiGatewayRequest, SubscriptionServer, WebSocketSendMes
 import { RefreshScheduler, ScheduledRefreshOptions } from './RefreshScheduler';
 import { OrchestratorApi, OrchestratorApiOptions } from './OrchestratorApi';
 import { CompilerApi, type CompilerApiOptions } from './CompilerApi';
-import { DevServer } from './DevServer';
+import type { DevServer } from './DevServer';
 import { agentCollect } from './agentCollect';
 import { OrchestratorStorage } from './OrchestratorStorage';
 import { createLogger, logStartup } from './logger';
@@ -331,7 +331,10 @@ export class CubejsServerCore {
     }
 
     if (this.options.devServer) {
-      this.devServer = new DevServer(this, {
+      // Required on demand: DevServer pulls in Babel through the schema converters
+      // eslint-disable-next-line global-require,@typescript-eslint/no-require-imports
+      const { DevServer: DevServerClass } = require('./DevServer') as typeof import('./DevServer');
+      this.devServer = new DevServerClass(this, {
         dockerVersion: getEnv('dockerImageVersion'),
         externalDbTypeFn: this.contextToExternalDbType,
         isReadyForQueryProcessing: this.isReadyForQueryProcessing.bind(this)

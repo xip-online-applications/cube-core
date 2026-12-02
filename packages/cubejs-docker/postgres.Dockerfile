@@ -49,7 +49,6 @@ COPY packages/cubejs-backend-cloud/package.json packages/cubejs-backend-cloud/pa
 COPY packages/cubejs-backend-native/package.json packages/cubejs-backend-native/package.json
 COPY packages/cubejs-backend-shared/package.json packages/cubejs-backend-shared/package.json
 COPY packages/cubejs-base-driver/package.json packages/cubejs-base-driver/package.json
-COPY packages/cubejs-cli/package.json packages/cubejs-cli/package.json
 COPY packages/cubejs-cubestore-driver/package.json packages/cubejs-cubestore-driver/package.json
 COPY packages/cubejs-event-emitter/package.json packages/cubejs-event-emitter/package.json
 COPY packages/cubejs-postgres-driver/package.json packages/cubejs-postgres-driver/package.json
@@ -81,7 +80,6 @@ COPY packages/cubejs-backend-cloud/ packages/cubejs-backend-cloud/
 COPY packages/cubejs-backend-native/ packages/cubejs-backend-native/
 COPY packages/cubejs-backend-shared/ packages/cubejs-backend-shared/
 COPY packages/cubejs-base-driver/ packages/cubejs-base-driver/
-COPY packages/cubejs-cli/ packages/cubejs-cli/
 COPY packages/cubejs-cubestore-driver/ packages/cubejs-cubestore-driver/
 COPY packages/cubejs-event-emitter/ packages/cubejs-event-emitter/
 COPY packages/cubejs-postgres-driver/ packages/cubejs-postgres-driver/
@@ -106,7 +104,7 @@ RUN set -eu; \
     mkdir /out; \
     for p in rust/cubesql rust/cubestore \
       packages/cubejs-api-gateway packages/cubejs-backend-cloud packages/cubejs-backend-native \
-      packages/cubejs-backend-shared packages/cubejs-base-driver packages/cubejs-cli \
+      packages/cubejs-backend-shared packages/cubejs-base-driver \
       packages/cubejs-cubestore-driver packages/cubejs-event-emitter packages/cubejs-postgres-driver \
       packages/cubejs-query-orchestrator packages/cubejs-schema-compiler packages/cubejs-server \
       packages/cubejs-server-core packages/cubejs-templates packages/cubejs-tracer; do \
@@ -164,7 +162,12 @@ COPY --from=prod_deps /cubejs .
 # prod_deps stripped scripts/devDependencies; restore the real manifests.
 COPY --from=build /out/ ./
 
-COPY packages/cubejs-docker/bin/cubejs-dev /usr/local/bin/cubejs
+RUN ln -s /cubejs/packages/cubejs-server/bin/server /usr/local/bin/cubejs-server
+# cubejs-cli was removed upstream (v1.8.36). Keep the old entrypoint working for
+# deployments that override the command, mapping it as DEPRECATION.md says:
+# `cubejs server` -> `cubejs-server`, `cubejs dev-server` -> `cubejs-server dev-server`.
+RUN printf '#!/bin/sh\n[ "$1" = server ] && shift\nexec cubejs-server "$@"\n' > /usr/local/bin/cubejs \
+    && chmod +x /usr/local/bin/cubejs
 
 # By default Node dont search in parent directory from /cube/conf
 ENV NODE_PATH=/cube/conf/node_modules:/cube/node_modules
@@ -174,4 +177,4 @@ WORKDIR /cube/conf
 
 EXPOSE 4000
 
-CMD ["cubejs", "server"]
+CMD ["cubejs-server"]
