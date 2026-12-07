@@ -272,7 +272,11 @@ export class SubscriptionServer {
         throw new UserError(`Invalid request id: ${JSON.stringify(baseRequestId)}`);
       }
 
-      const requestId = `${baseRequestId}-span-${uuidv4()}`;
+      // The query cache serves an entry written under the same request UUID without waiting, so it
+      // can answer a client's continue-wait poll. A server re-run must wait for fresh data instead,
+      // so each one gets its own UUID; the client's id stays its prefix for log correlation.
+      const requestUUID = isSubscription ? `${baseRequestId}-rerun-${uuidv4()}` : baseRequestId;
+      const requestId = `${requestUUID}-span-${uuidv4()}`;
 
       context = await this.apiGateway.contextByReq(
         // TODO: We need to standardize type for WS request type

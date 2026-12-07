@@ -1,3 +1,5 @@
+import { extractRequestUUID } from '@cubejs-backend/shared';
+
 import { SubscriptionServer } from '../../src/ws/subscription-server';
 import { LocalSubscriptionStore, LocalSubscriptionStoreConnection } from '../../src/ws/local-subscription-store';
 import { ApiGateway } from '../../src/gateway';
@@ -502,6 +504,30 @@ describe('SubscriptionServer', () => {
       }));
 
       expect(mockApiGateway.contextByReq.mock.calls[0][2]).toMatch(/^client-req-1-span-[0-9a-f-]{36}$/);
+    });
+
+    // The query cache treats an equal request UUID as a client polling its own request and
+    // serves the entry that request wrote, so a server re-run must not share the client's UUID
+    it('should give every server re-run of a subscription its own request UUID', async () => {
+      const { mockApiGateway, mockSubscriptionStore, mockSendMessage, mockContextAcceptor, mockEventEmitterInterface } = createMocks();
+      const message = {
+        method: 'subscribe',
+        messageId: 'msg-1',
+        requestId: 'client-req-1',
+        params: { query: { measures: ['Orders.count'] } },
+      };
+      mockSubscriptionStore.getAllSubscriptions = jest.fn().mockReturnValue([{ connectionId: 'conn-1', message }]);
+      const server = track(new SubscriptionServer(mockApiGateway, mockSendMessage, mockSubscriptionStore, mockContextAcceptor, mockEventEmitterInterface));
+
+      await server.processMessage('conn-1', JSON.stringify(message));
+      await server.processSubscriptions();
+      await server.processSubscriptions();
+
+      const uuids = mockApiGateway.contextByReq.mock.calls.map(call => extractRequestUUID(call[2]));
+      expect(uuids[0]).toBe('client-req-1');
+      expect(uuids[1]).toMatch(/^client-req-1-rerun-[0-9a-f-]{36}$/);
+      expect(uuids[2]).toMatch(/^client-req-1-rerun-[0-9a-f-]{36}$/);
+      expect(uuids[1]).not.toBe(uuids[2]);
     });
   });
 
