@@ -63,6 +63,9 @@ type SubscribeLoadsEntry = {
   running: number,
   // Bumped on every unsubscribe, so each load can tell whether one happened since it started
   unsubscribes: number,
+  // A cube renewal skipped the subscription while a load ran. That load may have read the data from
+  // before the renewal, so the subscription runs once more when the last load ends
+  renewSkipped: boolean,
 };
 
 export class SubscriptionServer {
@@ -401,7 +404,7 @@ export class SubscriptionServer {
 
     let entry = loads.get(subscriptionId);
     if (!entry) {
-      entry = { running: 0, unsubscribes: 0 };
+      entry = { running: 0, unsubscribes: 0, renewSkipped: false };
       loads.set(subscriptionId, entry);
     }
 
@@ -428,9 +431,34 @@ export class SubscriptionServer {
           if (connectionLoads.size === 0 && this.subscribeLoads.get(connectionId) === connectionLoads) {
             this.subscribeLoads.delete(connectionId);
           }
+
+          if (trackedEntry.renewSkipped) {
+            this.rerunSubscription(connectionId, subscriptionId);
+          }
         }
       },
     };
+  }
+
+  /**
+   * Re-runs a subscription that is still stored, as the tick does. Never rejects: failures are logged.
+   */
+  protected async rerunSubscription(connectionId: string, subscriptionId: string): Promise<void> {
+    try {
+      const subscription = await this.subscriptionStore.getSubscription(connectionId, subscriptionId);
+      if (!subscription) {
+        return;
+      }
+
+      await this.handleMessage(connectionId, subscription.message, true);
+    } catch (e: any) {
+      this.apiGateway.log({
+        type: 'WebSocket Subscription Error',
+        service: 'api-ws',
+        connectionId,
+        error: e?.stack || String(e),
+      });
+    }
   }
 
   protected isSubscribeLoadInFlight(connectionId: string, subscriptionId: string | undefined): boolean {
@@ -448,6 +476,20 @@ export class SubscriptionServer {
       // logging must never break message handling
       return false;
     }
+  }
+
+  /**
+   * Returns whether a load of the subscription is in flight; if so, it runs once more when it ends.
+   */
+  protected markRenewSkipped(connectionId: string, subscriptionId: string | undefined): boolean {
+    const entry = subscriptionId === undefined ? undefined : this.subscribeLoads.get(connectionId)?.get(subscriptionId);
+    if (!entry) {
+      return false;
+    }
+
+    entry.renewSkipped = true;
+
+    return true;
   }
 
   public async processSubscriptions() {
@@ -487,9 +529,8 @@ export class SubscriptionServer {
       tenantId,
       cubes,
       subs: this.subscriptionStore.getSubscriptionsByCubeName(tenantId, cubes)
-        // As in the tick: a subscription whose load is in flight is left to that load. The next
-        // tick re-runs it if that load read the data from before the renewal
-        .filter(subscription => !this.isSubscribeLoadInFlight(subscription.connectionId, subscription.message?.messageId)),
+        // A subscription whose load is in flight is left to that load, which runs it once more when it ends
+        .filter(subscription => !this.markRenewSkipped(subscription.connectionId, subscription.message?.messageId)),
     }));
     const subs = perTenant.map(t => t.subs).flat();
 

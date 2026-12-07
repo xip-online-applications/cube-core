@@ -1412,25 +1412,45 @@ describe('SubscriptionServer', () => {
       expect(sentMessages.filter((m) => m.messageId === '1' && m.message?.data)).toHaveLength(1);
     });
 
-    it('should not re-run a subscription on a cube renewal while its load is in flight', async () => {
-      const { server, store, mockApiGateway, sentMessages, pendingLoads, finishLoad } = createServer();
+    it('should re-run a subscription once after its load when cube renewals skipped it', async () => {
+      const { server, store, mockApiGateway, pendingLoads, finishLoad } = createServer();
       await server.processMessage('conn-1', JSON.stringify({ authorization: 'token' }));
       await store.setAuthContext('conn-1', { securityContext: { tenantId: 't1' } });
 
       const { done: inFlight } = await startLoad(server, pendingLoads, subscribeMessage('1'));
       await server.renewCubes([{ tenantId: 't1', cubes: ['Orders'] }]);
+      await server.renewCubes([{ tenantId: 't1', cubes: ['Orders'] }]);
       await flush();
       expect(mockApiGateway.subscribe).toHaveBeenCalledTimes(1);
 
+      // The load may have read the data from before the renewals, so one follow-up run catches up
       finishLoad();
       await inFlight;
-      expect(sentMessages.filter((m) => m.messageId === '1' && m.message?.data)).toHaveLength(1);
+      for (let i = 0; i < 20 && pendingLoads.length === 0; i++) {
+        await flush();
+      }
+      expect(mockApiGateway.subscribe).toHaveBeenCalledTimes(2);
 
-      // Once the load ended, a renewal re-runs it
-      await server.renewCubes([{ tenantId: 't1', cubes: ['Orders'] }]);
+      finishLoad();
+      await flush();
       await flush();
       expect(mockApiGateway.subscribe).toHaveBeenCalledTimes(2);
+    });
+
+    it('should not re-run a subscription after its load when it was unsubscribed during the load', async () => {
+      const { server, store, mockApiGateway, pendingLoads, finishLoad } = createServer();
+      await server.processMessage('conn-1', JSON.stringify({ authorization: 'token' }));
+      await store.setAuthContext('conn-1', { securityContext: { tenantId: 't1' } });
+
+      const { done: inFlight } = await startLoad(server, pendingLoads, subscribeMessage('1'));
+      await server.renewCubes([{ tenantId: 't1', cubes: ['Orders'] }]);
+      await server.processMessage('conn-1', JSON.stringify({ unsubscribe: '1' }));
       finishLoad();
+      await inFlight;
+      await flush();
+      await flush();
+
+      expect(mockApiGateway.subscribe).toHaveBeenCalledTimes(1);
     });
 
     it('should not re-send an unchanged result on a heartbeat re-send', async () => {
