@@ -436,6 +436,33 @@ export const QueryCacheTest = (name: string, options: QueryCacheTestOptions) => 
         expect(cache.logger.mock.calls.map(c => c[0])).toContain('Waiting for renew');
       });
 
+      it('passes the renewal key to the queue, so a renewal does not take a result stored under an older key', async () => {
+        const cacheKey = QueryCache.queryCacheKey({ query: 'renewal-key-to-queue', values: [] });
+        await seedCache(cacheKey, {
+          time: Date.now() - 100 * 1000,
+          result: 'cached-data',
+          renewalKey: cache.queryCacheKey(renewalKeyOld),
+        });
+
+        const spy = jest.spyOn(cache, 'queryWithRetryAndRelease').mockImplementation(async () => 'new-result');
+
+        try {
+          await cache.cacheQueryResult('SELECT 1', [], cacheKey, 3600, {
+            renewalThreshold: 600,
+            renewalKey: renewalKeyNew,
+            waitForRenew: true,
+            requestId: 'req-renewal-key-span-1',
+            dataSource: 'default',
+          });
+
+          expect(spy).toHaveBeenCalledWith('SELECT 1', [], expect.objectContaining({
+            renewalKey: cache.queryCacheKey(renewalKeyNew),
+          }));
+        } finally {
+          spy.mockRestore();
+        }
+      });
+
       it('key matches + not expired: returns cached, no fetchNew', async () => {
         const cacheKey = QueryCache.queryCacheKey({ query: 'key-match-fresh', values: [] });
         const entry = {

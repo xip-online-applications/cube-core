@@ -701,6 +701,7 @@ export class QueryCache {
       aliasNameToMember,
       renewCycle,
       primaryQuery,
+      renewalKey,
     }: {
       cacheKey: CacheKey,
       dataSource: string,
@@ -716,6 +717,9 @@ export class QueryCache {
       aliasNameToMember?: { [alias: string]: string } | null,
       renewCycle?: boolean,
       primaryQuery?: boolean,
+      // The refresh key state this caller renews against. The queue only hands this caller a result
+      // stored by an earlier execution if that execution ran under the same key.
+      renewalKey?: string,
     }
   ) {
     const queue = external
@@ -733,6 +737,7 @@ export class QueryCache {
       lambdaTypes,
       renewCycle,
       primaryQuery,
+      renewalKey,
     };
 
     const opt = {
@@ -1276,6 +1281,7 @@ export class QueryCache {
         lambdaTypes: options.lambdaTypes,
         renewCycle: options.renewCycle,
         primaryQuery: options.primaryQuery,
+        renewalKey,
       });
 
     return result.then(res => {

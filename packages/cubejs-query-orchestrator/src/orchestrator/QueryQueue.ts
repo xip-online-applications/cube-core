@@ -39,7 +39,15 @@ export type ExecuteInQueueOptions = Omit<AddToQueueOptions, 'queueId'> & {
   spanId?: string
 };
 
-type QueueExecutionResult = { result?: unknown, error?: string, streamResult?: boolean };
+type QueueExecutionResult = {
+  result?: unknown,
+  error?: string,
+  streamResult?: boolean,
+  // The query's renewal key and the request that queued it, so a later caller can tell whether a stored
+  // result still answers it. Only set for queries that carry a renewal key.
+  renewalKey?: string,
+  requestUUID?: string,
+};
 
 /**
  * The `QueuePriority` rung a priority falls on, as a bounded metric tag. Priorities are open
@@ -293,7 +301,7 @@ export class QueryQueue {
       // query (initialized by the /cubejs-system/v1/pre-aggregations/jobs
       // endpoint).
       let result = !query.forceBuild && await queueConnection.getResult(queryKey, options.externalId);
-      if (result && !result.streamResult) {
+      if (result && !result.streamResult && this.isStoredResultCurrent(result, query, options)) {
         return this.parseResult(result);
       }
 
@@ -455,6 +463,39 @@ export class QueryQueue {
     });
 
     return { promise, dispose };
+  }
+
+  /**
+   * Whether a result stored by an execution that already finished answers this caller. Cube Store
+   * keeps that result for minutes and hands it to the first caller that asks for the query, so
+   * without this check a renewal after a data change takes the rows read before the change and
+   * never runs the query.
+   */
+  protected isStoredResultCurrent(
+    result: QueueExecutionResult,
+    query: QueryDef,
+    options: AddToQueueOptions,
+  ): boolean {
+    const { renewalKey } = query;
+    if (!renewalKey || !result.renewalKey || result.renewalKey === renewalKey) {
+      return true;
+    }
+
+    // A continue-wait poll of the request that queued the query takes its result even if the
+    // key moved meanwhile, so polling converges
+    if (options.externalId && result.requestUUID === options.externalId) {
+      return true;
+    }
+
+    this.logger('Skipping stored result of an older renewal key', {
+      queueId: options.queueId,
+      spanId: options.spanId,
+      queryKey: query.queryKey,
+      queuePrefix: this.redisQueuePrefix,
+      requestId: options.requestId,
+    });
+
+    return false;
   }
 
   /**
@@ -1062,7 +1103,11 @@ export class QueryQueue {
                     }
                   },
                 )
-              )
+              ),
+              ...(query.query?.renewalKey ? {
+                renewalKey: query.query.renewalKey,
+                requestUUID: query.requestId && extractRequestUUID(query.requestId),
+              } : {}),
             };
             break;
         }
