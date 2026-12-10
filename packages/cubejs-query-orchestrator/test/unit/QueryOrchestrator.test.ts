@@ -1633,6 +1633,8 @@ describe('QueryOrchestrator', () => {
         requestId: preAggregationExternalRefreshKey.requestId,
         useCsvQuery: undefined,
         inlineTables: undefined,
+        // A refresh key query renews against its own cache key
+        renewalKey: expect.stringContaining('SQL_QUERY_RESULT'),
       }
     ]);
 
@@ -1652,6 +1654,8 @@ describe('QueryOrchestrator', () => {
         requestId: preAggregationExternalRefreshKey.requestId,
         useCsvQuery: undefined,
         inlineTables: undefined,
+        // A refresh key query renews against its own cache key
+        renewalKey: expect.stringContaining('SQL_QUERY_RESULT'),
       }
     ]);
   });
