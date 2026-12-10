@@ -115,6 +115,38 @@ describe('ApiGateway.subscribe result dedupe', () => {
     expect(state.resultHash).toBeUndefined();
   });
 
+  test('a load that started earlier and finishes last does not overwrite a newer result', async () => {
+    // Client re-sends are not held back by a load in flight, so two loads of one subscription can
+    // overlap. The one that started first read the data from before the change; it ends last.
+    stubLoad(regularResult([{ a: 1 }]));
+    await tick();
+    res.mockClear();
+
+    let releaseStale!: () => void;
+    const staleGate = new Promise<void>((resolve) => {
+      releaseStale = resolve;
+    });
+    jest.spyOn(gw, 'load')
+      .mockImplementationOnce(async ({ res: loadRes }: any) => {
+        const message = regularResult([{ a: 1 }]);
+        await staleGate;
+        await loadRes(message);
+      })
+      .mockImplementationOnce(async ({ res: loadRes }: any) => {
+        await loadRes(regularResult([{ a: 2 }]));
+      });
+
+    const stale = tick();
+    await tick();
+    releaseStale();
+    await stale;
+
+    const sentRows = res.mock.calls.map(([message]) => JSON.parse(JSON.stringify(message)));
+    // The client must end on the newer rows, and the stored hash must match what it was sent last
+    expect(sentRows[sentRows.length - 1]).toEqual(JSON.parse(JSON.stringify(regularResult([{ a: 2 }]))));
+    expect(state.resultHash).toEqual(gw.subscriptionResultHash({ message: regularResult([{ a: 2 }]), opts: undefined }));
+  });
+
   test('sends the first good result after an error, even if it equals the pre-error result', async () => {
     stubLoad(new ResultWrapper([{ a: 1 }]));
     await tick();
