@@ -888,6 +888,45 @@ ${tableCube('secret', [], `    pre_aggregations:${rollup('CUBE.id, CUBE.name')}`
       expect(await cubesOf(patched('sales.couriers_count'))).toEqual(['couriers', 'orders', 'sales']);
     });
 
+    test.each(PLANNERS)('a patched measure does not change its source measure ($planner)', async ({ native }) => {
+      const paid = `      - name: paid
+        sql: total
+        type: sum
+        filters:
+          - sql: "{CUBE}.paid"`;
+
+      await withPlanner(native, () => withModel(`
+cubes:
+${tableCube('orders', ['secret'], paid)}
+${tableCube('secret', [])}
+`, async (api) => {
+        const plain: any = { timezone: 'UTC', measures: ['orders.paid'] };
+        const patched: any = {
+          timezone: 'UTC',
+          measures: [{
+            expression: {
+              type: 'PatchMeasure',
+              sourceMeasure: 'orders.paid',
+              replaceAggregationType: null,
+              // eslint-disable-next-line no-template-curly-in-string, no-new-func
+              addFilters: [{ sql: new Function('secret', 'return `${secret.name} > 100`') }],
+            },
+            cubeName: 'orders',
+            name: 'patched',
+            expressionName: 'patched',
+            definition: 'patched-1',
+          }],
+        };
+
+        const names = await api.getQueryCubeNames(plain);
+        expect([...await api.getQueryCubeNames(patched)].sort()).toEqual(['orders', 'secret']);
+
+        const { sql } = await api.getSql(plain, { includeDebugInfo: true });
+        expect(sql[0]).not.toContain('secret');
+        await expectSqlWithin(api, plain, names);
+      }));
+    }, 60000);
+
     test('reads a member with the security context of the caller', async () => {
       const query = (manager: boolean) => ({
         dimensions: ['guarded.label'], contextSymbols: { securityContext: { manager } },
