@@ -3,7 +3,7 @@ import request from 'supertest';
 import { DefaultEventEmitter } from '@cubejs-backend/event-emitter';
 import type { Request as NativeRequest, LoadRequestMeta } from '@cubejs-backend/native';
 
-import { ApiGateway, CheckCubeAccessFn, CubejsHandlerError, SQLServer, SubscriptionServer } from '../src';
+import { ApiGateway, CheckCubeAccessFn, CubejsHandlerError, SQLServer, SubscriptionServer, UserError } from '../src';
 import type { ApiGatewayOptions } from '../src/types/gateway';
 import type { Query } from '../src/types/query';
 import { AdapterApiMock, compilerApi as compilerApiMock, DataSourceStorageMock } from './mocks';
@@ -35,7 +35,7 @@ async function setup(options: Partial<ApiGatewayOptions> = {}) {
     const names = JSON.stringify(query).match(/\b(Foo|orders|secret)\b/g) || [];
     return [...new Set<string>(names)];
   });
-  const compilerApi = {
+  const compilerApi: any = {
     ...await compilerApiMock({} as any),
     getQueryCubeNames,
     getGraphQLSchema: (): null => null,
@@ -240,6 +240,175 @@ describe('checkCubeAccess', () => {
     const sentMessage = JSON.parse(JSON.stringify(refused));
     expect(sentMessage).toMatchObject({ messageId: '1', status: 403, message: REFUSAL });
     expect(JSON.stringify(sentMessage)).not.toContain('secret');
+  });
+
+  describe('names of cubes the query did not touch', () => {
+    // What the compiler returns for a query served by a rollup that also holds a refused cube
+    const wideRollup = {
+      sql: ['SELECT name FROM foo__wide', []],
+      order: [],
+      external: false,
+      dataSource: 'default',
+      preAggregations: [{ preAggregationId: 'Foo.wide', loadSql: ['CREATE TABLE foo__wide AS SELECT * FROM t_secret', []] }],
+      lambdaQueries: { 'Foo.wide': { sqlAndParams: ['SELECT * FROM t_secret', []] } },
+      rollupMatchResults: [{
+        name: 'Foo.wide',
+        tableName: 'foo__wide',
+        references: {
+          allowNonStrictDateRangeMatch: true,
+          measures: ['Foo.bar', 'Foo.secret.total'],
+          dimensions: ['Foo.id', 'secret.name'],
+          timeDimensions: [{ dimension: 'Foo.time', granularity: 'day' }, { dimension: 'secret.at', granularity: 'day' }],
+          rollups: ['secret.main'],
+          rollupsReferences: [{ measures: [], dimensions: ['secret.id', 'Foo.id'], timeDimensions: [] }],
+          joinTree: { root: 'Foo', joins: [{ from: 'Foo', to: 'secret' }] },
+        },
+        canUsePreAggregation: true,
+      }],
+    };
+    const playgroundContext = { ...context, signedWithPlaygroundAuthSecret: true };
+
+    const withWideRollup = async (options: Partial<ApiGatewayOptions>) => {
+      const all = await setup(options);
+      all.compilerApi.getSql = jest.fn(async () => wideRollup);
+      return all;
+    };
+
+    test('/v1/sql leaves out the SQL that builds rollups, and the members of other cubes in them', async () => {
+      const { apiGateway } = await withWideRollup({ checkCubeAccess: refuseSecret });
+
+      const { message } = await respond(res => apiGateway.sql({ query: OPEN_QUERY, context: playgroundContext, res }));
+
+      expect(JSON.stringify(message)).not.toContain('secret');
+      expect(message.sql).not.toHaveProperty('preAggregations');
+      expect(message.sql.sql).toEqual(wideRollup.sql);
+      expect(message.sql.rollupMatchResults).toEqual([{
+        name: 'Foo.wide',
+        tableName: 'foo__wide',
+        references: {
+          allowNonStrictDateRangeMatch: true,
+          measures: ['Foo.bar'],
+          dimensions: ['Foo.id'],
+          timeDimensions: [{ dimension: 'Foo.time', granularity: 'day' }],
+          rollups: [],
+          rollupsReferences: [{ measures: [], dimensions: ['Foo.id'], timeDimensions: [] }],
+        },
+        canUsePreAggregation: true,
+      }]);
+    });
+
+    test.each([
+      ['without the option', {}, {}],
+      ['for the SQL API, which plans with it', { checkCubeAccess: refuseSecret }, { sqlApi: true }],
+    ])('/v1/sql is whole %s', async (_, options, extraContext) => {
+      const { apiGateway } = await withWideRollup(options);
+
+      const { message } = await respond(res => apiGateway.sql({ query: OPEN_QUERY, context: { ...context, ...extraContext }, res }));
+
+      expect(message.sql).toEqual({ ...wideRollup, order: {} });
+    });
+
+    test('/v1/load reports the rollups of the query, not those built for them', async () => {
+      const usedPreAggregations = {
+        foo__wide: { preAggregationId: 'Foo.wide', type: 'rollup', targetTableName: 'foo__wide_1' },
+        secret__base: { preAggregationId: 'secret.base', type: 'originalSql', targetTableName: 'secret__base_1' },
+      };
+
+      for (const options of [{}, { checkCubeAccess: refuseSecret }] as Partial<ApiGatewayOptions>[]) {
+        const { post, executeQuery } = await setup(options);
+        executeQuery.mockImplementation(async () => ({ data: [{ foo__bar: 42 }], usedPreAggregations }) as any);
+
+        const { body } = await post('load', { query: OPEN_QUERY });
+
+        const { secret__base: hidden, ...own } = {
+          foo__wide: { preAggregationId: 'Foo.wide', type: 'rollup' },
+          secret__base: { preAggregationId: 'secret.base', type: 'originalSql' },
+        };
+        expect(body.usedPreAggregations).toEqual(options.checkCubeAccess ? own : { ...own, secret__base: hidden });
+      }
+    });
+
+    test('an error of building a rollup is logged, not sent', async () => {
+      const { post, adapterApi, logger } = await withWideRollup({ checkCubeAccess: refuseSecret });
+      jest.spyOn(adapterApi, 'executeQuery').mockRejectedValue(new Error('relation "t_secret" does not exist'));
+
+      const res = await post('load', { query: OPEN_QUERY });
+
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: 'The query could not be run.' });
+      expect(JSON.stringify(logger.mock.calls)).toContain('t_secret');
+    });
+
+    test('"Continue wait" is still sent while a rollup is built', async () => {
+      const { post, adapterApi } = await withWideRollup({ checkCubeAccess: refuseSecret });
+      jest.spyOn(adapterApi, 'executeQuery').mockRejectedValue({ error: 'Continue wait' });
+
+      const res = await post('load', { query: OPEN_QUERY });
+
+      expect(res.status).toBe(200);
+      expect(res.body.error).toBe('Continue wait');
+    });
+
+    test.each([
+      ['names a cube of the model', "Ungrouped query requires primary keys to be present in dimensions: 'secret.id'."],
+      ['names a cube without quotes', 'Measure references cube Secret that leads to row multiplication'],
+      ['quotes something the caller did not send', "Can't join 'hidden'"],
+    ])('a planning error that %s is replaced', async (_, text) => {
+      const checkCubeAccess = jest.fn(refuseSecret);
+      const { post, getQueryCubeNames, compilerApi, logger, expectNothingRan } = await setup({ checkCubeAccess });
+      compilerApi.getCompilers = async () => ({ cubeEvaluator: { cubeNames: () => ['Foo', 'secret'] } });
+      getQueryCubeNames.mockRejectedValue(new UserError(text));
+
+      const res = await post('load', { query: OPEN_QUERY });
+
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({ error: 'The query could not be run.' });
+      expect(JSON.stringify(logger.mock.calls)).toContain(JSON.stringify(text).slice(1, -1));
+      expect(checkCubeAccess).not.toHaveBeenCalled();
+      expectNothingRan();
+    });
+
+    test('a planning error about what the caller sent keeps its text', async () => {
+      const { post, getQueryCubeNames, compilerApi, expectNothingRan } = await setup({ checkCubeAccess: refuseSecret });
+      compilerApi.getCompilers = async () => ({ cubeEvaluator: { cubeNames: () => ['Foo', 'secret'] } });
+      getQueryCubeNames.mockRejectedValue(new UserError("'typo' not found for path 'Foo.typo'"));
+
+      const res = await post('load', { query: { measures: ['Foo.typo'] } });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("'typo' not found for path 'Foo.typo'");
+      expectNothingRan();
+    });
+
+    test('an error about a filter that queryRewrite added is replaced', async () => {
+      const { post, compilerApi } = await setup({
+        checkCubeAccess: refuseSecret,
+        queryRewrite: async (query: any) => ({ ...query, filters: [{ member: 'secret.name', operator: 'set' }] }),
+      });
+      compilerApi.getCompilers = async () => ({ cubeEvaluator: { cubeNames: () => ['Foo', 'secret'] } });
+
+      for (const [text, sent] of [
+        ["Can't find join path to join 'Foo', 'secret'", 'The query could not be run.'],
+        ['A date range is required', 'A date range is required'],
+      ]) {
+        compilerApi.getSql = jest.fn().mockRejectedValue(new UserError(text));
+        const res = await post('load', { query: OPEN_QUERY });
+
+        expect(res.status).toBe(400);
+        expect(res.body.error).toBe(sent);
+      }
+    });
+
+    test('any other failure to collect the cubes gives no data and no text', async () => {
+      const { post, getQueryCubeNames, expectNothingRan } = await setup({ checkCubeAccess: refuseSecret });
+      getQueryCubeNames.mockRejectedValue(new Error('secret is broken'));
+
+      const res = await post('load', { query: OPEN_QUERY });
+
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: 'The query could not be run.' });
+      expectNothingRan();
+    });
   });
 
   describe('SQL API', () => {

@@ -1137,6 +1137,11 @@ export class PreAggregations {
     this.preAggregationMatch = preAggregationForQuery ?? null;
   }
 
+  /** The ids of all pre-aggregations the native planner matched, once it has planned this query. */
+  public nativeUsageIds(): string[] {
+    return (this.preAggregationUsageInfos || []).map(usage => `${usage.cubeName}.${usage.preAggregationName}`);
+  }
+
   private findAutoRollupPreAggregationsForCube(cube: string, preAggregations: Record<string, PreAggregationDefinitionExtended>): PreAggregationForQuery[] {
     if (
       this.query.measures.some((m) => {

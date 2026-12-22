@@ -1,20 +1,25 @@
-import type { BaseQuery } from '@cubejs-backend/schema-compiler';
+import { BaseQuery, UserError } from '@cubejs-backend/schema-compiler';
 
-type JoinHints = (string | string[])[];
+type JoinTree = NonNullable<BaseQuery['join']>;
 
-/** What evaluating one member of a query reads. */
-type Reading = {
-  cubeNames: string[];
-  memberNames: string[];
-  joinHints: JoinHints;
-  subQueryDimensions: string[];
-};
+/** An id no rollup has: with it as `preAggregationId`, a query is planned as if there were none. */
+export const NO_PRE_AGGREGATION = 'none';
+
+/** The rollups a lambda or a rollup join is made of, as `<cube>.<name>`. */
+function rollupPaths(cubeEvaluator: any, cubeName: string, preAggregation: any): string[] {
+  return preAggregation.rollupReferences ?
+    [].concat(cubeEvaluator.evaluateRollupReferences(cubeName, preAggregation.rollupReferences)) :
+    [];
+}
 
 /**
  * Collects every cube and view a planned query touches, for deciding who may run it: a missed
- * cube is a data leak, one too many only refuses a query. `allCubeNames` and `join` of the query
- * are not enough for that. They leave out what the planner adds later (subquery dimensions, the
- * joins per fact, the grain and filters of multi-stage measures), views, and the order.
+ * cube is a data leak, one too many only refuses a query.
+ *
+ * The joins come from the planner itself: which path it takes through the join graph depends on
+ * how it orders and groups the members, so that can't be derived from the query. The members add
+ * what no join tells: views, joins through an alias, the order, and definitions whose SQL is
+ * rendered outside of the plan.
  *
  * Members are evaluated anew rather than through the caches of `collectFrom`: those outlive the
  * security context, and don't tell the patched measures of one cube apart.
@@ -22,156 +27,131 @@ type Reading = {
 class QueryCubeNamesCollector {
   public readonly cubeNames = new Set<string>();
 
-  private readonly visitedSubQueries = new Set<string>();
+  // `any`: the evaluator is loosely typed
+  private readonly cubeEvaluator: any;
 
-  // `any`: the evaluator is loosely typed, and members include pseudo-members
-  public constructor(private readonly cubeEvaluator: any) {
+  public constructor(private readonly query: BaseQuery) {
+    this.cubeEvaluator = query.cubeEvaluator;
   }
 
-  public collect(query: BaseQuery): void {
-    query.allCubeNames.forEach(name => this.addCube(name));
+  public collect(): void {
+    this.query.allCubeNames.forEach(name => this.addCube(name));
+    this.collectJoins();
+    this.collectMembers();
+    this.collectDefaultFilters();
+    this.collectLambdaRollups();
+  }
 
-    const hintSets = this.collectMembers(query);
-    const trees = hintSets.flatMap(hints => (hints.length ? query.tryJoinTreeForHints(hints) : []));
+  private collectJoins(): void {
+    const { query } = this;
+    const planned = query.joinGraph.recordJoins(() => {
+      if (query.useNativeSqlPlanner) {
+        // Plans the joins like the SQL build does, without rendering the SQL
+        try {
+          query.findPreAggregationForQueryRust();
+        } catch (e: any) {
+          throw e.name === 'TesseractUserError' ? new UserError(e.message) : e;
+        }
+      } else {
+        // Not buildSqlAndParams(), whose cached result would ask for no join
+        query.buildParamAnnotatedSql();
+      }
+    });
 
-    for (const tree of [query.join, ...trees]) {
-      this.collectJoin(query, tree);
+    for (const { root, joins } of [query.join, ...planned].filter((tree): tree is JoinTree => !!tree)) {
+      this.addCube(root);
+      joins.forEach(({ from, to, originalFrom, originalTo }) => (
+        [from, to, originalFrom, originalTo].forEach(name => this.addCube(name))
+      ));
+    }
+  }
+
+  private collectMembers(): void {
+    const { query } = this;
+    const members: any[] = [
+      ...query.allMembersConcat(false).flatMap((m: any) => m.getMembers().flat(Infinity)),
+      ...query.joinMembersFromCustomSubQuery().flatMap(m => m.getMembers()),
+      ...this.orderPaths().map(path => this.newMember(path)),
+    ];
+    [query.options.joinHints || []].flat().forEach(hint => this.addPath(hint));
+    members.forEach(member => this.readMember(member));
+  }
+
+  /** Every default filter of a view counts, also one that a filter of this query releases. */
+  private collectDefaultFilters(): void {
+    // Also visits the cubes that are added on the way
+    for (const cubeName of this.cubeNames) {
+      for (const { memberReference } of this.cubeEvaluator.cubeFromPath(cubeName).defaultFilters || []) {
+        this.readMember(this.newMember(memberReference));
+      }
     }
   }
 
   /** A lambda pre-aggregation unions the rollups of other cubes with those of its own. */
-  public collectLambdaRollups(): void {
+  private collectLambdaRollups(): void {
     for (const cubeName of [...this.cubeNames]) {
       for (const preAggregation of Object.values<any>(this.cubeEvaluator.preAggregationsForCube(cubeName))) {
-        if (preAggregation.type === 'rollupLambda' && preAggregation.rollupReferences) {
-          [].concat(this.cubeEvaluator.evaluateRollupReferences(cubeName, preAggregation.rollupReferences))
-            .forEach((rollup: string) => this.addPath(rollup));
+        if (preAggregation.type === 'rollupLambda') {
+          rollupPaths(this.cubeEvaluator, cubeName, preAggregation).forEach(rollup => this.addPath(rollup));
         }
       }
     }
   }
 
-  /**
-   * Adds the cubes the members of the query read. Returns the join hints of each join the planner
-   * may build: it joins every measure to the other members on its own when there are several facts.
-   */
-  private collectMembers(query: BaseQuery): JoinHints[] {
-    const baseHints: JoinHints = [...(query.options.joinHints || [])];
-    const measureHints: JoinHints[] = [];
-    const seenMembers = new Set<string>();
-    baseHints.forEach(hint => this.addPath(hint));
-
-    const members: any[] = [
-      ...query.allMembersConcat(false).flatMap((m: any) => m.getMembers().flat(Infinity)),
-      ...query.joinMembersFromCustomSubQuery().flatMap(m => m.getMembers()),
-      ...this.orderPaths(query).map(path => this.newMember(query, path)),
-    ];
-
-    for (let member = members.shift(); member; member = members.shift()) {
-      const reading = this.read(query, member);
-      const hints: JoinHints = [...(member.joinHint?.length ? [member.joinHint] : []), ...reading.joinHints];
-      if (member.measure) {
-        measureHints.push(hints);
-      } else {
-        baseHints.push(...hints);
-      }
-
-      const readMembers = reading.memberNames.map(name => this.resolveMember(name)).filter(Boolean);
-      const isMultiStage = readMembers.some(({ definition }) => definition.multiStage);
-
-      for (const { path, cubeName, definition } of readMembers) {
-        if (!seenMembers.has(path)) {
-          seenMembers.add(path);
-          members.push(
-            ...this.addedPaths(cubeName, definition).map(added => this.newMember(query, added)),
-            ...this.skippedSqlMembers(cubeName, definition),
-          );
-          // The stages below a multi-stage measure are joined on their own
-          if (isMultiStage && !definition.multiStage && this.cubeEvaluator.isMeasure(path)) {
-            members.push(query.newMeasure(path));
-          }
-        }
-      }
-    }
-
-    return [baseHints, ...measureHints, ...measureHints.map(hints => [...hints, ...baseHints])];
-  }
-
-  private collectJoin(query: BaseQuery, tree: BaseQuery['join'] | null): void {
-    if (!tree) {
-      return;
-    }
-    this.addCube(tree.root);
-    tree.joins.forEach(({ from, to, originalFrom, originalTo }) => (
-      [from, to, originalFrom, originalTo].forEach(name => this.addCube(name))
-    ));
-    query.joinMembersFromJoin(tree).flatMap(m => m.getMembers()).forEach(m => this.read(query, m));
-  }
-
-  private read(query: BaseQuery, member: any): Reading {
-    const reading: Reading = { cubeNames: [], memberNames: [], joinHints: [], subQueryDimensions: [] };
+  private readMember(member: any): void {
+    const { query } = this;
+    const reading = {
+      cubeNames: [] as string[],
+      memberNames: [] as string[],
+      joinHints: [] as (string | string[])[],
+      subQueryDimensions: [] as string[],
+    };
     const instance = member.aliasPath && this.cubeEvaluator.resolveMemberPath(member.aliasPath);
-    query.evaluateSymbolSqlWithContext(() => query.traverseSymbol(member), {
+    query.evaluateSymbolSqlWithContext(() => {
+      query.traverseSymbol(member);
+      this.lateSql(reading.memberNames).forEach(symbol => query.traverseSymbol(symbol));
+    }, {
       ...reading,
       instanceMemberNames: true,
       ...(instance ? { memberInstance: { path: instance.instancePath, cube: instance.targetCube } } : {}),
     });
 
     this.addCube(member.cube().name);
-    this.addPath(member.joinHint || []);
-    this.addPath(member.aliasPath || []);
-    reading.cubeNames.forEach(name => this.addCube(name));
-    reading.memberNames.forEach(name => this.addPath(name));
-    reading.subQueryDimensions.forEach(dimension => this.collectSubQuery(query, dimension));
-    return reading;
+    [
+      member.joinHint || [],
+      member.aliasPath || [],
+      ...reading.cubeNames,
+      ...reading.memberNames,
+      ...reading.joinHints,
+    ].forEach(path => this.addPath(path));
   }
 
-  private collectSubQuery(query: BaseQuery, dimension: string): void {
-    if (!this.visitedSubQueries.has(dimension)) {
-      this.visitedSubQueries.add(dimension);
-      this.collect(query.subQueryDescription(dimension).subQuery);
-    }
-  }
-
-  /** Members a definition adds to the query next to those its SQL reads. */
-  private addedPaths(cubeName: string, definition: any): string[] {
-    const filterPaths = (items: any[] = []): string[] => items.flatMap(
-      item => (item.and || item.or ? filterPaths(item.and || item.or) : [item.member])
+  /**
+   * SQL in the definition of a member that is rendered after the joins are planned: the format
+   * of a measure, and the time shifts of a calendar.
+   */
+  private lateSql(memberNames: string[]): any[] {
+    return memberNames.map(name => this.resolveMember(name)).filter(resolved => !!resolved?.definition).flatMap(
+      ({ cubeName, definition }) => [definition.format, ...[].concat(definition.timeShift || [])]
+        .filter((part: any) => part?.sql)
+        .map((part: any) => ({
+          path: (): null => null,
+          cube: () => this.cubeEvaluator.cubeFromPath(cubeName),
+          definition: () => ({ sql: part.sql }),
+        }))
     );
-    return [
-      ...(definition.addGroupByReferences || []),
-      ...(definition.grain?.includeReferences || []),
-      ...(definition.timeShiftReferences || []).map((shift: any) => shift.timeDimension),
-      ...filterPaths(definition.filter?.include),
-    ].filter(Boolean).map(path => (path.includes('.') ? path : `${cubeName}.${path}`));
-  }
-
-  /** The SQL of a definition that evaluating the member passes over, as pseudo-members. */
-  private skippedSqlMembers(cubeName: string, definition: any): any[] {
-    const { switch: switchSql, when = [], else: otherwise } = definition.case || {};
-    return [
-      switchSql,
-      ...[...when, otherwise].flatMap((branch: any) => [branch?.sql, branch?.label?.sql]),
-      definition.format?.sql,
-      // Of a calendar cube
-      ...Object.values<any>(definition.granularities || {}).map(granularity => granularity.sql),
-      ...[].concat(definition.timeShift || []).map((shift: any) => shift.sql),
-    ].filter(sql => typeof sql === 'function').map(sql => ({
-      path: (): null => null,
-      cube: () => this.cubeEvaluator.cubeFromPath(cubeName),
-      definition: () => ({ sql }),
-    }));
   }
 
   /** The order comes as `[path, direction]` before the gateway remaps it, as `{ id }` after. */
-  private orderPaths(query: BaseQuery): string[] {
-    const { order } = query.options as { order?: any };
+  private orderPaths(): string[] {
+    const { order } = this.query.options as { order?: any };
     const ids = Array.isArray(order) ? order.map(item => (Array.isArray(item) ? item[0] : item?.id)) : Object.keys(order || {});
     // Any other id names a member expression of the query
     return ids.filter(id => typeof id === 'string' && this.resolveMember(id));
   }
 
-  private newMember(query: BaseQuery, path: string): any {
+  private newMember(path: string): any {
+    const { query } = this;
     const { fullPath, targetPath } = this.cubeEvaluator.resolveMemberPath(path) || { fullPath: path, targetPath: path };
     if (this.cubeEvaluator.isMeasure(targetPath)) {
       return query.newMeasure(fullPath);
@@ -215,9 +195,34 @@ class QueryCubeNamesCollector {
   }
 }
 
+/** @param query planned with `NO_PRE_AGGREGATION`: from a rollup, not every cube is joined */
 export function collectQueryCubeNames(query: BaseQuery): string[] {
-  const collector = new QueryCubeNamesCollector(query.cubeEvaluator);
-  collector.collect(query);
-  collector.collectLambdaRollups();
+  const collector = new QueryCubeNamesCollector(query);
+  collector.collect();
   return [...collector.cubeNames];
+}
+
+/** Whether a rollup join of one of these cubes may serve a query, see `matchedRollupJoinCubes`. */
+export function haveRollupJoin(cubeEvaluator: any, cubeNames: string[]): boolean {
+  return cubeNames.some(name => Object.values<any>(cubeEvaluator.preAggregationsForCube(name))
+    .some(({ type }) => type === 'rollupJoin'));
+}
+
+/**
+ * The cubes whose rollups are joined to serve `query`, which can be more than the query itself
+ * touches. `query` is planned with its pre-aggregations.
+ */
+export function matchedRollupJoinCubes(query: BaseQuery): string[] {
+  const cubeEvaluator: any = query.cubeEvaluator;
+  const matched = query.preAggregations.findPreAggregationForQuery();
+  const matches = [
+    ...(matched ? [matched.preAggregationId] : []),
+    ...query.preAggregations.nativeUsageIds(),
+  ];
+
+  return [...new Set(matches.flatMap(id => {
+    const [cubeName, name] = id.split('.');
+    const preAggregation = cubeEvaluator.preAggregationsForCube(cubeName)[name];
+    return preAggregation?.type === 'rollupJoin' ? rollupPaths(cubeEvaluator, cubeName, preAggregation) : [];
+  }).map(rollup => rollup.split('.')[0]))];
 }

@@ -31,7 +31,7 @@ import type { SchemaFileRepository } from '@cubejs-backend/shared';
 import { NormalizedQuery, MemberExpression } from '@cubejs-backend/api-gateway';
 import { DriverCapabilities } from '@cubejs-backend/base-driver';
 import { DbTypeInternalFn, DialectClassFn, LoggerFn } from './types';
-import { collectQueryCubeNames } from './queryCubeNames';
+import { collectQueryCubeNames, haveRollupJoin, matchedRollupJoinCubes, NO_PRE_AGGREGATION } from './queryCubeNames';
 import { getSharedCompilerCaches, SHARED_COMPILER_CACHES_MAX } from './SharedCompilerCaches';
 
 type Context = any;
@@ -629,15 +629,23 @@ export class CompilerApi {
   }
 
   /**
-   * The cubes and views the query touches, for deciding who may run it. Collected from the
-   * planned query and kept across requests, like `getQueryMemberNames`: per compiled model,
+   * The cubes and views the query touches, for deciding who may run it. Collected while planning
+   * the query and kept across requests, like `getQueryMemberNames`: per compiled model,
    * and per security context when `query` carries one in `contextSymbols`.
    */
   public async getQueryCubeNames(query: NormalizedQuery, requestId?: string): Promise<string[]> {
     const compilers = await this.getCompilers({ requestId: requestId ?? query.requestId });
     const getCubeNames = async () => {
+      const withoutRollups = await this.createSqlGenerator(compilers, { ...query, preAggregationId: NO_PRE_AGGREGATION } as NormalizedQuery);
+      const cubeNames = compilers.compiler.withQuery(withoutRollups, () => collectQueryCubeNames(withoutRollups));
+
+      if (!haveRollupJoin(compilers.cubeEvaluator, cubeNames)) {
+        return cubeNames;
+      }
+
       const sqlGenerator = await this.createSqlGenerator(compilers, query);
-      return compilers.compiler.withQuery(sqlGenerator, () => collectQueryCubeNames(sqlGenerator));
+      const joined = compilers.compiler.withQuery(sqlGenerator, () => matchedRollupJoinCubes(sqlGenerator));
+      return [...new Set([...cubeNames, ...joined])];
     };
 
     if (!this.sqlCache) {
