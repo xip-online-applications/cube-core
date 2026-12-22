@@ -251,6 +251,10 @@ describe('checkCubeAccess', () => {
       dataSource: 'default',
       preAggregations: [{ preAggregationId: 'Foo.wide', loadSql: ['CREATE TABLE foo__wide AS SELECT * FROM t_secret', []] }],
       lambdaQueries: { 'Foo.wide': { sqlAndParams: ['SELECT * FROM t_secret', []] } },
+      canUseTransformedQuery: {
+        timeDimensions: [['Foo.time', 'day']],
+        granularityHierarchies: { 'Foo.time.day': ['day', 'hour'], 'secret.at.day': ['day', 'hour'] },
+      },
       rollupMatchResults: [{
         name: 'Foo.wide',
         tableName: 'foo__wide',
@@ -297,6 +301,14 @@ describe('checkCubeAccess', () => {
       }]);
     });
 
+    test('/v1/dry-run lists the granularities of the time dimensions in the query only', async () => {
+      const { post } = await withWideRollup({ checkCubeAccess: refuseSecret });
+
+      const { body } = await post('dry-run', { query: OPEN_QUERY });
+
+      expect(body.transformedQueries[0].granularityHierarchies).toEqual({ 'Foo.time.day': ['day', 'hour'] });
+    });
+
     test.each([
       ['without the option', {}, {}],
       ['for the SQL API, which plans with it', { checkCubeAccess: refuseSecret }, { sqlApi: true }],
@@ -339,14 +351,28 @@ describe('checkCubeAccess', () => {
       expect(JSON.stringify(logger.mock.calls)).toContain('t_secret');
     });
 
-    test('"Continue wait" is still sent while a rollup is built', async () => {
-      const { post, adapterApi } = await withWideRollup({ checkCubeAccess: refuseSecret });
-      jest.spyOn(adapterApi, 'executeQuery').mockRejectedValue({ error: 'Continue wait' });
+    test.each([
+      ['Continue wait', 200, 'Continue wait'],
+      ['Error: Query execution timeout after 10 min of waiting', 400, 'Error: Query execution timeout after 10 min of waiting'],
+    ])('"%s" while a rollup is built is sent unchanged', async (error, status, sent) => {
+      const { post, adapterApi, logger } = await withWideRollup({ checkCubeAccess: refuseSecret });
+      jest.spyOn(adapterApi, 'executeQuery').mockRejectedValue({ error });
 
       const res = await post('load', { query: OPEN_QUERY });
 
-      expect(res.status).toBe(200);
-      expect(res.body.error).toBe('Continue wait');
+      expect(res.status).toBe(status);
+      expect(res.body.error).toBe(sent);
+      expect(JSON.stringify(logger.mock.calls)).not.toMatch(/Query Error Hidden|could not be run/);
+    });
+
+    test('an error of a query without rollups is sent as it is', async () => {
+      const { post, adapterApi } = await setup({ checkCubeAccess: refuseSecret });
+      jest.spyOn(adapterApi, 'executeQuery').mockRejectedValue({ error: 'Error: division by zero' });
+
+      const res = await post('load', { query: OPEN_QUERY });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Error: division by zero');
     });
 
     test.each([

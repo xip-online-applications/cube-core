@@ -295,6 +295,20 @@ function sqlResultWithin(sqlQuery: any, cubes: Set<string>): any {
   };
 }
 
+/** The annotation of a result, whose measures can list drill members of other cubes. */
+function annotationWithin<T extends { measures: Record<string, any> }>(annotation: T, cubes: Set<string>): T {
+  const within = (members?: string[]) => members?.filter(member => isPathWithin(member, cubes));
+
+  return {
+    ...annotation,
+    measures: R.mapObjIndexed((measure: any) => ({
+      ...measure,
+      drillMembers: within(measure.drillMembers),
+      drillMembersGrouped: measure.drillMembersGrouped && R.mapObjIndexed(within, measure.drillMembersGrouped),
+    }), annotation.measures),
+  };
+}
+
 /** The used rollups of `cubes`: building one of them can read rollups of other cubes. */
 function usedPreAggregationsWithin(
   usedPreAggregations: Record<string, any> | undefined,
@@ -306,6 +320,9 @@ function usedPreAggregationsWithin(
     )) :
     usedPreAggregations;
 }
+
+/** The answers about waiting for a query, which name nothing: clients poll on the first one. */
+const WAITING_ERROR = /^(Error: )?(Continue wait|Query execution timeout after [\d.]+ min of waiting)$/;
 
 /** `text` in a form in which a cube name and the SQL alias made from it are the same. */
 function comparableNames(text: string): Set<string> {
@@ -2053,7 +2070,8 @@ class ApiGateway {
       };
     }));
 
-    // The cubes of the request, only known with the option
+    // The cubes of the request, only known with the option. Known limit: what row-level security
+    // and `queryRewrite` add below isn't asked about.
     const cubes = this.options.checkCubeAccess &&
       await this.assertCubeAccess(this.options.checkCubeAccess, queryNormalizationResult, compilerApi, context);
 
@@ -2176,7 +2194,7 @@ class ApiGateway {
    * `queryRewrite`. With null, only a text without any name is kept.
    */
   private async errorWithoutCubeNames(e: any, query: unknown, context: RequestContext): Promise<any> {
-    if (!this.options.checkCubeAccess || [e?.error, e?.message].includes('Continue wait')) {
+    if (!this.options.checkCubeAccess || [e?.error, e?.message].some(text => WAITING_ERROR.test(text))) {
       return e;
     }
 
@@ -2407,7 +2425,7 @@ class ApiGateway {
 
       const toQuery = (sqlQuery) => ({
         // The SQL API plans with the whole result, and doesn't pass it on to the client
-        ...(cubes && !context.sqlApi ? sqlResultWithin(sqlQuery, cubes) : sqlQuery),
+        ...(cubes && !context.sqlApi ? sqlResultWithin(this.sanitizeSqlQuery(sqlQuery), cubes) : sqlQuery),
         order: R.fromPairs(sqlQuery.order.map(({ id: key, desc }) => [key, desc ? 'desc' : 'asc']))
       });
 
@@ -2813,7 +2831,7 @@ class ApiGateway {
     try {
       await this.assertApiScope('data', context.securityContext);
 
-      const [queryType, _, normalizedQueries] = await this.getNormalizedQueries(query, context, undefined, undefined);
+      const [queryType, _, normalizedQueries, cubes] = await this.getNormalizedQueries(query, context, undefined, undefined);
 
       const sqlQueries = await this.withoutCubeNamesInErrors(query, context, () => Promise.all<any>(
         normalizedQueries.map(async (normalizedQuery) => (await this.getCompilerApi(context)).getSql(
@@ -2831,7 +2849,7 @@ class ApiGateway {
         queryOrder: sqlQueries.map((sqlQuery) => R.fromPairs(
           sqlQuery.order.map(({ id: member, desc }) => [member, desc ? 'desc' : 'asc'])
         )),
-        transformedQueries: sqlQueries.map((sqlQuery) => sqlQuery.canUseTransformedQuery),
+        transformedQueries: sqlQueries.map((sqlQuery) => (cubes ? this.sanitizeSqlQuery(sqlQuery) : sqlQuery).canUseTransformedQuery),
         pivotQuery: getPivotQuery(queryType, normalizedQueries)
       });
     } catch (e: any) {
@@ -2877,8 +2895,10 @@ class ApiGateway {
     return sqlQueries;
   }
 
-  private sanitizeSqlQuery(sqlQuery: any): any {
+  private sanitizeSqlQuery(cachedSqlQuery: any): any {
+    const sqlQuery = { ...cachedSqlQuery };
     if (sqlQuery.canUseTransformedQuery) {
+      sqlQuery.canUseTransformedQuery = { ...sqlQuery.canUseTransformedQuery };
       // Keep only granularityHierarchies related to the query time dimensions
       const tdArr = sqlQuery.canUseTransformedQuery.timeDimensions.map(([m, _g]) => m);
       if (tdArr.length > 0) {
@@ -3000,6 +3020,7 @@ class ApiGateway {
     cubes?: Set<string>,
   ): ResultWrapper {
     const usedPreAggregations = usedPreAggregationsWithin(response.usedPreAggregations, cubes);
+    annotation = cubes ? annotationWithin(annotation, cubes) : annotation;
     const resultWrapper = response.data;
 
     const transformDataParams = {
