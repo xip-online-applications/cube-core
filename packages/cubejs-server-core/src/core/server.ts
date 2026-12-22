@@ -549,6 +549,7 @@ export class CubejsServerCore {
         checkAuth: this.options.checkAuth,
         queryRewrite:
           this.options.queryRewrite || this.options.queryTransformer,
+        checkCubeAccess: this.options.checkCubeAccess,
         extendContext: this.options.extendContext,
         playgroundAuthSecret: getEnv('playgroundAuthSecret'),
         apiSecrets: this.options.apiSecrets,

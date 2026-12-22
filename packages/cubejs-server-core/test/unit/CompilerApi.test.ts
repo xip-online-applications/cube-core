@@ -315,6 +315,353 @@ views:
     });
   });
 
+  describe('getQueryCubeNames', () => {
+    const plainCube = (name: string, extra = '') => `
+  - name: ${name}
+    sql_table: ${name}
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: name
+        sql: name
+        type: string
+    measures:
+      - name: count
+        type: count
+${extra}`;
+    const join = (to: string, relationship = 'many_to_one', alias?: string) => `
+      - name: ${to}
+        ${alias ? `alias: ${alias}` : ''}
+        sql: "{CUBE}.${to}_id = {${to}}.id"
+        relationship: ${relationship}`;
+
+    const model = `
+cubes:
+${['regions', 'countries', 'invoices', 'couriers'].map(name => plainCube(name)).join('')}
+${plainCube('people', `    joins:${join('countries')}`)}
+${plainCube('accounts', `    joins:${join('invoices', 'one_to_many')}`)}
+${plainCube('devices', `    joins:${join('regions')}`)}
+${plainCube('campaigns', `    joins:${join('regions')}`)}
+${plainCube('visits', `    joins:${join('devices')}`)}
+${plainCube('signups', `    joins:${join('campaigns')}`)}
+  - name: customers
+    sql_table: customers
+    joins:${join('regions')}${join('accounts', 'one_to_many')}
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: name
+        sql: name
+        type: string
+      - name: invoice_count
+        sql: "{invoices.count}"
+        type: number
+        sub_query: true
+    segments:
+      - name: big
+        sql: "{CUBE}.big"
+  - name: orders
+    sql_table: orders
+    joins:${join('customers')}${join('people', 'many_to_one', 'buyer')}${join('couriers')}
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: status
+        sql: status
+        type: string
+      - name: created_at
+        sql: created_at
+        type: time
+      - name: currency
+        type: switch
+        values: [EUR, USD]
+      - name: contact
+        type: string
+        case:
+          switch: "{CUBE.currency}"
+          when:
+            - value: EUR
+              sql: "{CUBE.status}"
+          else:
+            sql: "{customers.name}"
+      - name: buyer_country
+        sql: "{buyer.countries.name}"
+        type: string
+    measures:
+      - name: count
+        type: count
+      - name: amount
+        sql: amount
+        type: sum
+      - name: amount_by_region
+        multi_stage: true
+        sql: "{amount}"
+        type: sum
+        add_group_by: [regions.name]
+      - name: amount_in_region
+        multi_stage: true
+        sql: "{amount}"
+        type: number
+        filter:
+          include:
+            - member: regions.name
+              operator: equals
+              values: [north]
+      - name: courier_rank
+        multi_stage: true
+        type: rank
+        order_by:
+          - sql: "{couriers.count}"
+            dir: asc
+      - name: people_if_paid
+        multi_stage: true
+        type: number
+        case:
+          switch: "{CUBE.currency}"
+          when:
+            - value: EUR
+              sql: "{CUBE.amount}"
+          else:
+            sql: "{people.count}"
+      - name: amount_formatted
+        sql: amount
+        type: sum
+        format:
+          sql: "MAX({couriers.name})"
+  - name: fiscal
+    calendar: true
+    sql_table: fiscal
+    joins:${join('regions')}${join('couriers')}
+    dimensions:
+      - name: at
+        sql: at
+        type: time
+        primary_key: true
+        granularities:
+          - name: month
+            sql: "{regions.name}"
+        time_shift:
+          - interval: 1 month
+            type: prior
+            sql: "{couriers.name}"
+  - name: events
+    sql_table: events
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: at
+        sql: at
+        type: time
+    measures:
+      - name: count
+        type: count
+    pre_aggregations:
+      - name: main
+        measures: [CUBE.count]
+        time_dimension: CUBE.at
+        granularity: day
+        partition_granularity: month
+      - name: all_events
+        type: rollup_lambda
+        rollups: [events_archive.main, CUBE.main]
+  - name: events_archive
+    sql_table: events_archive
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: at
+        sql: at
+        type: time
+    measures:
+      - name: count
+        type: count
+    pre_aggregations:
+      - name: main
+        measures: [CUBE.count]
+        time_dimension: CUBE.at
+        granularity: day
+        partition_granularity: month
+
+views:
+  - name: sales
+    cubes:
+      - join_path: orders
+        includes: [count, amount, amount_by_region]
+      - join_path: orders.customers.regions
+        prefix: true
+        includes: [name, count]
+      - join_path: orders.couriers
+        prefix: true
+        includes: [count]
+`;
+    const contextModel = `
+cube('guarded', {
+  sql: 'SELECT * FROM guarded',
+  joins: { regions: { sql: \`\${CUBE}.region_id = \${regions}.id\`, relationship: 'belongsTo' } },
+  dimensions: {
+    id: { sql: 'id', type: 'number', primaryKey: true },
+    label: { sql: \`\${SECURITY_CONTEXT.manager.unsafeValue() ? regions.name : CUBE.id}\`, type: 'string' },
+  },
+});
+`;
+
+    const createApi = (files: () => { fileName: string, content: string }[], schemaVersion = () => '1') => new CompilerApi(
+      { localPath: () => '/mock/path', dataSchemaFiles: async () => files() },
+      async () => 'postgres',
+      {
+        logger: () => {}, // eslint-disable-line @typescript-eslint/no-empty-function
+        sqlCache: true,
+        schemaVersion,
+      }
+    );
+
+    // One compiled model for all queries, as compiling it is most of the work
+    let compilerApi: CompilerApi;
+
+    beforeAll(async () => {
+      compilerApi = createApi(() => [{ fileName: 'model.yml', content: model }, { fileName: 'guarded.js', content: contextModel }]);
+      await compilerApi.getCompilers();
+    }, 60000);
+
+    afterAll(() => compilerApi.dispose());
+
+    const cubesOf = async (query: any) => [...await compilerApi.getQueryCubeNames({ timezone: 'UTC', ...query })].sort();
+
+    test.each([
+      ['a measure', { measures: ['orders.count'] }, ['orders']],
+      ['a dimension', { dimensions: ['customers.name'] }, ['customers']],
+      ['a cube only in a join path', { measures: ['orders.count'], dimensions: ['regions.name'] }, ['customers', 'orders', 'regions']],
+      ['a cube only in a filter', {
+        measures: ['orders.count'], filters: [{ member: 'customers.name', operator: 'equals', values: ['a'] }],
+      }, ['customers', 'orders']],
+      ['a cube only in a nested filter', {
+        measures: ['orders.count'],
+        filters: [{ or: [
+          { member: 'orders.status', operator: 'set' },
+          { and: [{ member: 'regions.name', operator: 'equals', values: ['a'] }, { member: 'orders.status', operator: 'set' }] },
+        ] }],
+      }, ['customers', 'orders', 'regions']],
+      ['a cube only in a measure filter', {
+        dimensions: ['orders.status'], filters: [{ member: 'couriers.count', operator: 'gt', values: ['1'] }],
+      }, ['couriers', 'orders']],
+      ['a cube only in a segment', { measures: ['orders.count'], segments: ['customers.big'] }, ['customers', 'orders']],
+      ['a cube only in a time dimension', {
+        dimensions: ['couriers.name'], timeDimensions: [{ dimension: 'orders.created_at', granularity: 'day' }],
+      }, ['couriers', 'orders']],
+      ['a cube only in the order of a normalized query', { measures: ['orders.count'], order: [['customers.name', 'asc']] }, ['customers', 'orders']],
+      ['a cube only in the order of an adapter query', { measures: ['orders.count'], order: [{ id: 'customers.name', desc: false }] }, ['customers', 'orders']],
+      ['a cube instance behind a join alias', { measures: ['orders.count'], dimensions: ['orders.buyer.name'] }, ['orders', 'people']],
+      ['every cube on a path through a join alias', { dimensions: ['orders.buyer.countries.name'] }, ['countries', 'orders', 'people']],
+      ['a member that reads through a join alias', { dimensions: ['orders.buyer_country'] }, ['countries', 'orders', 'people']],
+      ['a long member path without an alias', { dimensions: ['orders.customers.name'] }, ['customers', 'orders']],
+      ['join hints', { measures: ['orders.count'], joinHints: [['orders', 'customers', 'regions']] }, ['customers', 'orders', 'regions']],
+      ['a view with the cubes behind its member', { measures: ['sales.count'] }, ['orders', 'sales']],
+      ['the join path of a view', { dimensions: ['sales.regions_name'] }, ['customers', 'orders', 'regions', 'sales']],
+      ['a subquery dimension with the joins inside it', { dimensions: ['customers.invoice_count'] }, ['accounts', 'customers', 'invoices']],
+      ['the joins of several facts', {
+        measures: ['visits.count', 'signups.count'], dimensions: ['regions.name'],
+      }, ['campaigns', 'devices', 'regions', 'signups', 'visits']],
+      ['the grain a multi-stage measure adds', { measures: ['orders.amount_by_region'] }, ['customers', 'orders', 'regions']],
+      ['the filter a multi-stage measure adds', { measures: ['orders.amount_in_region'] }, ['customers', 'orders', 'regions']],
+      ['the order of a rank measure', { measures: ['orders.courier_rank'], dimensions: ['orders.status'] }, ['couriers', 'orders']],
+      ['the grain a multi-stage measure adds behind a view', { measures: ['sales.amount_by_region'] }, ['customers', 'orders', 'regions', 'sales']],
+      ['the branches of a measure case', { measures: ['orders.people_if_paid'] }, ['orders', 'people']],
+      ['the branches of a dimension case', { dimensions: ['orders.contact'] }, ['customers', 'orders']],
+      ['the format of a measure', { measures: ['orders.amount_formatted'] }, ['couriers', 'orders']],
+      ['the granularities and time shifts of a calendar', {
+        timeDimensions: [{ dimension: 'fiscal.at', granularity: 'month' }],
+      }, ['couriers', 'fiscal', 'regions']],
+      ['the cubes whose rollups a lambda pre-aggregation adds', { measures: ['events.count'] }, ['events', 'events_archive']],
+      ['a member expression', {
+        measures: [{
+          // eslint-disable-next-line no-template-curly-in-string, no-new-func
+          expression: new Function('orders', 'customers', 'return `SUM(${orders.id}) + MAX(${customers.name})`'),
+          cubeName: 'orders',
+          name: 'expr',
+          expressionName: 'expr',
+          definition: 'expr-1',
+        }],
+      }, ['customers', 'orders']],
+      ['the condition of a pushed down subquery join', {
+        measures: ['orders.count'],
+        subqueryJoins: [{
+          sql: 'SELECT 1 AS x',
+          alias: 'sub',
+          joinType: 'LEFT',
+          // eslint-disable-next-line no-template-curly-in-string, no-new-func
+          on: { expression: new Function('customers', 'return `${customers.name} = sub.x`'), cubeName: 'customers', name: 'on', definition: 'on-1' },
+        }],
+      }, ['customers', 'orders']],
+    ])('includes %s', async (_, query, expected) => {
+      expect(await cubesOf(query)).toEqual(expected);
+    });
+
+    test('tells patched measures of one view apart', async () => {
+      const patched = (sourceMeasure: string): any => ({
+        measures: [{
+          expression: { type: 'PatchMeasure', sourceMeasure, replaceAggregationType: null, addFilters: [] },
+          cubeName: 'sales',
+          name: 'patched',
+          expressionName: 'patched',
+          definition: sourceMeasure,
+        }],
+      });
+
+      expect(await cubesOf(patched('sales.count'))).toEqual(['orders', 'sales']);
+      expect(await cubesOf(patched('sales.couriers_count'))).toEqual(['couriers', 'orders', 'sales']);
+    });
+
+    test('reads a member with the security context of the caller', async () => {
+      const query = (manager: boolean) => ({
+        dimensions: ['guarded.label'], contextSymbols: { securityContext: { manager } },
+      });
+
+      expect(await cubesOf(query(false))).toEqual(['guarded']);
+      expect(await cubesOf(query(true))).toEqual(['guarded', 'regions']);
+      expect(await cubesOf(query(false))).toEqual(['guarded']);
+    });
+
+    test('collects the names once across requests, and again for a new model', async () => {
+      const couriers = (name: string) => `
+cubes:
+${plainCube('regions')}
+  - name: couriers
+    sql_table: couriers
+    joins:${join('regions')}
+    dimensions:
+      - name: name
+        sql: "${name}"
+        type: string
+`;
+      let schemaVersion = '1';
+      let content = couriers('{CUBE}.name');
+      const changingApi = createApi(() => [{ fileName: 'model.yml', content }], () => schemaVersion);
+
+      try {
+        const query = (requestId: string): any => ({ dimensions: ['couriers.name'], timezone: 'UTC', requestId });
+        const first = await changingApi.getQueryCubeNames(query('request-1'), 'request-1');
+        expect(first).toEqual(['couriers']);
+        expect(await changingApi.getQueryCubeNames(query('request-2'), 'request-2')).toBe(first);
+
+        content = couriers('{regions.name}');
+        schemaVersion = '2';
+        expect([...await changingApi.getQueryCubeNames(query('request-3'), 'request-3')].sort()).toEqual(['couriers', 'regions']);
+      } finally {
+        changingApi.dispose();
+      }
+    }, 60000);
+  });
+
   describe('metaConfig visibility by access policy', () => {
     const model = `
 cubes:

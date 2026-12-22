@@ -25,6 +25,8 @@ interface RequestContext {
   appName?: string,
   protocol?: string,
   apiType?: string,
+  /** Set by the SQL API server: the Postgres connection or `/v1/cubesql` */
+  sqlApi?: boolean,
 }
 
 /**
@@ -70,6 +72,16 @@ interface Request extends ExpressRequest {
  */
 type QueryRewriteFn =
   (query: Query, context: RequestContext) => Promise<Query>;
+
+type CubeAccessRefusal = { cubes: string[]; code: string; message: string };
+
+/**
+ * The cubes the caller may not use, or null. `cubes` holds every cube a request touches.
+ * `sqlApi`: the Postgres connection or /v1/cubesql. The client gets `message` and `code`,
+ * the refused cubes are only logged.
+ */
+type CheckCubeAccessFn =
+  (cubes: string[], context: RequestContext, options: { sqlApi: boolean }) => Promise<CubeAccessRefusal | null>;
 
 /**
  * Function that should provides a logic for extracting security
@@ -265,6 +277,8 @@ export type {
   Request,
   SqlApiRequest,
   QueryRewriteFn,
+  CubeAccessRefusal,
+  CheckCubeAccessFn,
   SecurityContextExtractorFn,
   ExtendContextFn,
   ResponseResultFn,

@@ -31,6 +31,7 @@ import type { SchemaFileRepository } from '@cubejs-backend/shared';
 import { NormalizedQuery, MemberExpression } from '@cubejs-backend/api-gateway';
 import { DriverCapabilities } from '@cubejs-backend/base-driver';
 import { DbTypeInternalFn, DialectClassFn, LoggerFn } from './types';
+import { collectQueryCubeNames } from './queryCubeNames';
 import { getSharedCompilerCaches, SHARED_COMPILER_CACHES_MAX } from './SharedCompilerCaches';
 
 type Context = any;
@@ -625,6 +626,26 @@ export class CompilerApi {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { requestId: queryRequestId, ...keyQuery } = query;
     return compilers.compilerCache.getQueryCache({ query: keyQuery }).cache(['memberNames'], getMemberNames);
+  }
+
+  /**
+   * The cubes and views the query touches, for deciding who may run it. Collected from the
+   * planned query and kept across requests, like `getQueryMemberNames`: per compiled model,
+   * and per security context when `query` carries one in `contextSymbols`.
+   */
+  public async getQueryCubeNames(query: NormalizedQuery, requestId?: string): Promise<string[]> {
+    const compilers = await this.getCompilers({ requestId: requestId ?? query.requestId });
+    const getCubeNames = async () => {
+      const sqlGenerator = await this.createSqlGenerator(compilers, query);
+      return compilers.compiler.withQuery(sqlGenerator, () => collectQueryCubeNames(sqlGenerator));
+    };
+
+    if (!this.sqlCache) {
+      return getCubeNames();
+    }
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { requestId: queryRequestId, ...keyQuery } = query;
+    return compilers.compilerCache.getQueryCache({ query: keyQuery }).cache(['cubeNames'], getCubeNames);
   }
 
   protected async getGroupsFromContext(context: Context): Promise<Set<string>> {

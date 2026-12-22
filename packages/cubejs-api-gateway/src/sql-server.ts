@@ -208,7 +208,10 @@ export class SQLServer {
         }
       },
       meta: async ({ request, session, onlyCompilerId }) => {
-        const context = await this.apiGateway.contextByReq(<any> request, session.securityContext, request.id);
+        const context = {
+          ...await this.apiGateway.contextByReq(<any> request, session.securityContext, request.id),
+          sqlApi: true,
+        };
 
         // eslint-disable-next-line no-async-promise-executor
         return new Promise(async (resolve, reject) => {
@@ -359,7 +362,10 @@ export class SQLServer {
       sqlGenerators: async (paramsJson: string) => {
         // TODO get rid of it
         const { request, session } = JSON.parse(paramsJson);
-        const context = await this.apiGateway.contextByReq(<any> request, session.securityContext, request.id);
+        const context = {
+          ...await this.apiGateway.contextByReq(<any> request, session.securityContext, request.id),
+          sqlApi: true,
+        };
 
         // eslint-disable-next-line no-async-promise-executor
         return new Promise(async (resolve, reject) => {
@@ -457,6 +463,8 @@ export class SQLServer {
     return {
       ...context,
       ...req.meta,
+      // Last, so the client's meta can't clear it
+      sqlApi: true,
     };
   }
 

@@ -96,6 +96,7 @@ const schemaOptions = Joi.object().keys({
   jwt: jwtOptions,
   queryTransformer: Joi.func(),
   queryRewrite: Joi.func(),
+  checkCubeAccess: Joi.func(),
   preAggregationsSchema: Joi.alternatives().try(
     Joi.string(),
     Joi.func()

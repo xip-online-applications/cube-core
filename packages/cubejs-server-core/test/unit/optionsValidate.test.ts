@@ -45,3 +45,15 @@ describe('validateOptions sanitized result', () => {
     expect(validated).not.toBe(options);
   });
 });
+
+describe('validateOptions checkCubeAccess', () => {
+  test('accepts a function and keeps it', () => {
+    const checkCubeAccess = async (): Promise<null> => null;
+
+    expect(validateOptions({ checkCubeAccess }).checkCubeAccess).toBe(checkCubeAccess);
+  });
+
+  test('rejects anything else', () => {
+    expect(() => validateOptions({ checkCubeAccess: true })).toThrow(/checkCubeAccess/);
+  });
+});

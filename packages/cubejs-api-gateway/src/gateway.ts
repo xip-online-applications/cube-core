@@ -49,6 +49,7 @@ import {
   ExtendedRequestContext,
   Request,
   QueryRewriteFn,
+  CheckCubeAccessFn,
   SecurityContextExtractorFn,
   ExtendContextFn,
   ResponseResultFn,
@@ -1999,6 +2000,10 @@ class ApiGateway {
       };
     }));
 
+    if (this.options.checkCubeAccess) {
+      await this.assertCubeAccess(this.options.checkCubeAccess, queryNormalizationResult, compilerApi, context);
+    }
+
     let normalizedQueries: NormalizedQuery[] = await Promise.all(
       queryNormalizationResult.map(
         async ({ normalizedQuery, hasExpressionsInQuery }) => {
@@ -2070,6 +2075,38 @@ class ApiGateway {
     }
 
     return [queryType, normalizedQueries, queryNormalizationResult.map((it) => remapToQueryAdapterFormat(it.normalizedQuery))];
+  }
+
+  /**
+   * Asks the `checkCubeAccess` option about the cubes of all queries of a request, once. It comes
+   * before row-level security, `queryRewrite`, SQL generation and every result cache, so nothing
+   * has run for a request it refuses.
+   */
+  private async assertCubeAccess(
+    checkCubeAccess: CheckCubeAccessFn,
+    queries: { normalizedQuery: NormalizedQuery, hasExpressionsInQuery: boolean }[],
+    compilerApi: any,
+    context: RequestContext
+  ): Promise<void> {
+    const cubeNames: string[][] = await Promise.all(queries.map(({ normalizedQuery, hasExpressionsInQuery }) => {
+      const query = hasExpressionsInQuery ? this.evalMemberExpressionsInQuery(normalizedQuery) : normalizedQuery;
+      // With the security context, as the data model may choose what a member reads by it
+      return compilerApi.getQueryCubeNames(this.coerceForSqlQuery(query, context), context.requestId);
+    }));
+
+    const sqlApi = context.sqlApi === true;
+    const refusal = await checkCubeAccess([...new Set(cubeNames.flat())], context, { sqlApi });
+    if (refusal === null) {
+      return;
+    }
+    // A forgotten return value must not grant access
+    if (!refusal) {
+      throw new Error(`checkCubeAccess must return a refusal or null, but it returned ${refusal}`);
+    }
+
+    // The cube names are for this log only: the client gets the message and the code
+    this.log({ type: 'Cube Access Refused', cubes: refusal.cubes, code: refusal.code, sqlApi }, context);
+    throw new CubejsHandlerError(403, 'Forbidden', refusal.message, undefined, refusal.code);
   }
 
   protected async sql4sql({
@@ -3466,7 +3503,7 @@ class ApiGateway {
         error: e.message,
         duration: this.duration(requestStarted)
       }, context);
-      res({ error: e.message, stack, requestId, plainError }, { status: e.status });
+      res({ error: e.message, code: e.code, stack, requestId, plainError }, { status: e.status });
     } else if (e.error === 'Continue wait') {
       status = 200;
       this.log({
