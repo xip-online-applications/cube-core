@@ -24,7 +24,7 @@ import {
   redactSqlLiterals,
   rowsToColumnar,
 } from '@cubejs-backend/native';
-import type { SqlFilterItem, SqlFiltersResponse } from '@cubejs-backend/native';
+import type { SqlFilterItem, SqlFiltersResponse, SqlResponseStream } from '@cubejs-backend/native';
 import type {
   Application as ExpressApplication,
   ErrorRequestHandler,
@@ -107,7 +107,7 @@ import {
   remapToQueryAdapterFormat,
 } from './query';
 import { cachedHandler } from './cached-handler';
-import { refusedCubeNames } from './cube-access';
+import { markCubes, readCubeMarkers, readCubeMarkersIn, refusedCubeNames, withoutCubeMarkers } from './cube-access';
 import {
   CompletionInput,
   describeFailure,
@@ -776,7 +776,9 @@ class ApiGateway {
             throw new UserError(`Invalid query format: ${error.message || error.toString()}`);
           }
 
-          await this.sqlServer.execSql(body.query, res, req.context?.securityContext, body.cache, body.timezone, body.throwContinueWait, req.context?.requestId, body.responseFormat, body.params);
+          await this.streamWithinAccess(body.query, res, req.context, stream => (
+            this.sqlServer.execSql(body.query, stream, req.context?.securityContext, body.cache, body.timezone, body.throwContinueWait, req.context?.requestId, body.responseFormat, body.params)
+          ));
         } catch (e: any) {
           // Quickfix for https://github.com/cube-js/cube/issues/10450,
           // Right now, it's too complicated to fix the issue correctly, because
@@ -2046,6 +2048,7 @@ class ApiGateway {
     persistent = false,
     memberExpressions: boolean = false,
     cacheMode?: CacheMode,
+    markedCubes: string[] = [],
   ): Promise<[QueryType, NormalizedQuery[], NormalizedQuery[], Set<string>?]> {
     let query = this.parseQueryParam(inputQuery);
 
@@ -2110,7 +2113,7 @@ class ApiGateway {
     // The cubes of the request, only known with the option. Known limit: what row-level security
     // and `queryRewrite` add below isn't asked about.
     const cubes = this.options.checkCubeAccess &&
-      await this.assertCubeAccess(queryNormalizationResult, compilerApi, context);
+      await this.assertCubeAccess(queryNormalizationResult, compilerApi, context, markedCubes);
 
     let normalizedQueries: NormalizedQuery[] = await Promise.all(
       queryNormalizationResult.map(
@@ -2189,11 +2192,14 @@ class ApiGateway {
    * Asks the `checkCubeAccess` option about the cubes of all queries of a request, once. It comes
    * before row-level security, `queryRewrite`, SQL generation and every result cache, so nothing
    * has run for a request it refuses. Returns those cubes.
+   *
+   * @param markedCubes of the SQL that comes with the queries, see `markCubes`
    */
   private async assertCubeAccess(
     queries: { normalizedQuery: NormalizedQuery, hasExpressionsInQuery: boolean }[],
     compilerApi: any,
-    context: RequestContext
+    context: RequestContext,
+    markedCubes: string[]
   ): Promise<Set<string>> {
     const cubeNames: string[][] = await Promise.all(queries.map(async ({ normalizedQuery, hasExpressionsInQuery }) => {
       try {
@@ -2204,9 +2210,30 @@ class ApiGateway {
         throw await this.errorWithoutCubeNames(e, normalizedQuery, context);
       }
     }));
-    const cubes = new Set(cubeNames.flat());
+    const cubes = new Set([...cubeNames.flat(), ...markedCubes]);
     await this.assertCubesAllowed([...cubes], context);
     return cubes;
+  }
+
+  /**
+   * A query of the SQL API can hold the SQL of other queries it is joined with. This is the query
+   * without the markers of that SQL, which must stay out of cache keys and logs, and their cubes.
+   */
+  private unmarkedQuery<T>(query: T, context: RequestContext): { value: T, cubes: string[] } {
+    return this.options.checkCubeAccess && context.sqlApi ? readCubeMarkersIn(query) : { value: query, cubes: [] };
+  }
+
+  /** The same for SQL that was planned earlier. Without a marker nothing tells what it reads, so it doesn't run. */
+  private unmarkedSql(sql: string, context: RequestContext): { text: string, cubes: string[] } {
+    if (!this.options.checkCubeAccess) {
+      return { text: sql, cubes: [] };
+    }
+    const { text, cubes } = readCubeMarkers(sql);
+    if (!cubes) {
+      this.log({ type: 'Cube Access Refused', error: 'The SQL has no marker of the cubes it reads' }, context);
+      throw new CubejsHandlerError(403, 'Forbidden', 'The query could not be run.');
+    }
+    return { text, cubes };
   }
 
   /** Asks the option about `cubes`. Without the option, nothing is refused. */
@@ -2340,19 +2367,57 @@ class ApiGateway {
     }
 
     if (!result || (result as { error?: unknown }).error) {
-      const { cubeEvaluator } = await (await this.getCompilerApi(context)).getCompilers({ requestId: context.requestId });
+      const { cubeEvaluator }: { cubeEvaluator: any } = await (await this.getCompilerApi(context)).getCompilers({ requestId: context.requestId });
       const named = new Set((sql.replace(/'[^']*'/g, ' ').match(/[\p{L}\p{N}_$]+/gu) || []).map(name => name.toLowerCase()));
-      const cubes = cubeEvaluator.cubeNames().filter((name: string) => named.has(name.toLowerCase()));
+      const cubeNames: string[] = cubeEvaluator.cubeNames();
+      const cubes = cubeNames.filter(name => named.has(name.toLowerCase()));
       if (cubes.length) {
+        // A view is hidden with any cube it includes
+        const included = new Set(cubes.flatMap(name => cubeEvaluator.cubeFromPath(name).includedMembers || [])
+          .flatMap(({ path, memberPath }) => `${path || ''}.${memberPath}`.split('.')));
         // The native layer read the metadata as the SQL API
-        await this.assertCubesAllowed(cubes, context, true);
+        await this.assertCubesAllowed([...cubes, ...cubeNames.filter(name => included.has(name))], context, true);
       }
     }
     if (failure) {
       throw failure.e;
     }
 
-    return result!;
+    return readCubeMarkersIn(result!).value;
+  }
+
+  /**
+   * Lets the native layer stream the result of `sql` into `res`. With `checkCubeAccess` set, a
+   * query that fails before its first row is answered as by `withRefusalForNamedCubes`.
+   */
+  private async streamWithinAccess(
+    sql: string,
+    res: ExpressResponse,
+    context: RequestContext,
+    run: (target: SqlResponseStream) => Promise<void>
+  ): Promise<void> {
+    if (!this.options.checkCubeAccess) {
+      await run(res);
+      return;
+    }
+
+    let started = false;
+    let last: Buffer | undefined;
+    await this.withRefusalForNamedCubes(sql, context, async () => {
+      await run({
+        on: (event, listener) => res.on(event, listener),
+        write: chunk => {
+          started = true;
+          return res.write(withoutCubeMarkers(chunk));
+        },
+        end: chunk => {
+          last = chunk;
+        },
+      });
+      // The last chunk is there only for an error
+      return { error: !started && !!last };
+    });
+    res.end(last && withoutCubeMarkers(last));
   }
 
   /**
@@ -2560,7 +2625,7 @@ class ApiGateway {
   }
 
   public async sql({
-    query,
+    query: markedQuery,
     context,
     res,
     memberToAlias,
@@ -2575,6 +2640,7 @@ class ApiGateway {
     const requestStarted = new Date();
     const method = resolveMethod(httpMethod, apiType ?? context?.apiType);
     const releaseInFlight = this.beginCompletion(method);
+    const { value: query, cubes: markedCubes } = this.unmarkedQuery(markedQuery, context);
     const queryForLog = this.snapshotQueryForLog(query);
     let failure: { e: unknown } | undefined;
     let normalizedQueryType: string | undefined;
@@ -2583,7 +2649,7 @@ class ApiGateway {
       await this.assertApiScope('sql', context.securityContext);
 
       const [queryType, normalizedQueries, , cubes] =
-        await this.getNormalizedQueries(query, context, disableLimitEnforcing, memberExpressions);
+        await this.getNormalizedQueries(query, context, disableLimitEnforcing, memberExpressions, undefined, markedCubes);
       normalizedQueryType = queryType;
 
       const sqlQueries = await this.withoutCubeNamesInErrors(query, context, () => Promise.all<any>(
@@ -2598,8 +2664,9 @@ class ApiGateway {
       ));
 
       const toQuery = (sqlQuery) => ({
-        // The SQL API plans with the whole result, and doesn't pass it on to the client
         ...(cubes && !context.sqlApi ? sqlResultWithin(this.sanitizeSqlQuery(sqlQuery), cubes) : sqlQuery),
+        // The SQL API plans with the whole result, and sends the SQL back to `sqlApiLoad` to run it
+        ...(cubes && context.sqlApi ? { sql: [markCubes(sqlQuery.sql[0], cubes), ...sqlQuery.sql.slice(1)] } : {}),
         order: R.fromPairs(sqlQuery.order.map(({ id: key, desc }) => [key, desc ? 'desc' : 'asc']))
       });
 
@@ -2843,8 +2910,9 @@ class ApiGateway {
       await this.assertApiScope('sql', context.securityContext);
 
       const compilerApi = await this.getCompilerApi(context);
-      const matches = await Promise.all(queries.map(async (query) => {
-        const [, normalizedQueries] = await this.getNormalizedQueries(query, context, true, true);
+      const matches = await Promise.all(queries.map(async (markedQuery) => {
+        const { value: query, cubes: markedCubes } = this.unmarkedQuery(markedQuery, context);
+        const [, normalizedQueries] = await this.getNormalizedQueries(query, context, true, true, undefined, markedCubes);
         const results = await Promise.all(normalizedQueries.map(async (normalizedQuery) => {
           const sqlQuery: any = await this.withoutCubeNamesInErrors(query, context, () => compilerApi.getSql(
             this.coerceForSqlQuery({ ...normalizedQuery, disableExternalPreAggregations: false }, context),
@@ -2861,7 +2929,7 @@ class ApiGateway {
       await res({ matches });
     } catch (e: any) {
       this.handleError({
-        e, context, query: queries, res, requestStarted
+        e, context, query: this.unmarkedQuery(queries, context).value, res, requestStarted
       });
     }
   }
@@ -3249,17 +3317,18 @@ class ApiGateway {
    * Returns stream object which will be used to stream results from
    * the data source if applicable, returns `null` otherwise.
    */
-  public async stream(context: RequestContext, query: Query): Promise<null | {
+  public async stream(context: RequestContext, markedQuery: Query): Promise<null | {
     originalQuery: Query;
     normalizedQuery: NormalizedQuery;
     streamingQuery: unknown;
     stream: stream.Writable;
   }> {
     const requestStarted = new Date();
+    const { value: query, cubes: markedCubes } = this.unmarkedQuery(markedQuery, context);
 
     try {
       this.log({ type: 'Load Request', query, streaming: true }, context);
-      const [, normalizedQueries] = await this.getNormalizedQueries(query, context, true);
+      const [, normalizedQueries] = await this.getNormalizedQueries(query, context, true, false, undefined, markedCubes);
       const sqlQuery = (await this.getSqlQueriesInternal(
         context,
         normalizedQueries.map(q => ({ ...q, disableExternalPreAggregations: true }))
@@ -3468,10 +3537,14 @@ class ApiGateway {
     try {
       await this.assertApiScope('data', context.securityContext);
 
-      query = this.parseQueryParam(request.query);
+      const unmarked = this.unmarkedQuery(this.parseQueryParam(request.query), context);
+      query = unmarked.value;
+      const pushedDown = request.sqlQuery && this.unmarkedSql(request.sqlQuery[0], context);
 
-      const [queryType, normalizedQueries, , cubes] =
-        await this.getNormalizedQueries(query, context, request.streaming, request.memberExpressions, cacheMode);
+      // The SQL may join several cube queries, of which `query` is one
+      const [queryType, normalizedQueries, , cubes] = await this.getNormalizedQueries(
+        query, context, request.streaming, request.memberExpressions, cacheMode, [...unmarked.cubes, ...pushedDown?.cubes || []]
+      );
 
       const compilerApi = await this.getCompilerApi(context);
       let metaConfigResult = await compilerApi.metaConfig(request.context, {
@@ -3520,9 +3593,9 @@ class ApiGateway {
         };
       };
 
-      if (request.sqlQuery) {
+      if (request.sqlQuery && pushedDown) {
         const finalQuery: QueryBody = {
-          query: request.sqlQuery[0],
+          query: pushedDown.text,
           values: request.sqlQuery[1],
           cacheMode: request.cacheMode,
           requestId: context.requestId,

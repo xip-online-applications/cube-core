@@ -1,6 +1,7 @@
 import { createRequire } from 'module';
 import { createServer } from 'net';
 import type { AddressInfo, Server } from 'net';
+import { Writable } from 'stream';
 import { BaseDriver } from '@cubejs-backend/query-orchestrator';
 import type { CheckCubeAccessFn } from '@cubejs-backend/api-gateway';
 import { CubejsServerCore } from '../../src';
@@ -277,5 +278,167 @@ describe('checkCubeAccess with a server', () => {
         query.mockRestore();
       }
     });
+  });
+
+  const JOIN = 'SELECT o.status, MEASURE(o.count) FROM orders o INNER JOIN (SELECT name FROM secret GROUP BY 1) s ON o.status = s.name GROUP BY 1';
+  const SHAPES = [
+    ['a join', JOIN],
+    ['an IN subquery', 'SELECT status, MEASURE(count) FROM orders WHERE status IN (SELECT name FROM secret GROUP BY 1) GROUP BY 1'],
+    ['a union', 'SELECT status FROM orders GROUP BY 1 UNION ALL SELECT name FROM secret GROUP BY 1'],
+    ['a cube alone', 'SELECT MEASURE(total) FROM secret'],
+  ];
+
+  describe('/v1/cubesql', () => {
+    const cubesql = async (query: string, securityContext: object) => {
+      const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/cubejs-api/v1/cubesql`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: jwt.sign(securityContext, 'secret') },
+        body: JSON.stringify({ query }),
+      });
+      const text = await response.text();
+      return { status: response.status, text, rows: text.split('\n').filter(line => line.startsWith('{"data"')) };
+    };
+
+    test.each([
+      ...SHAPES,
+      ['a view that includes it', 'SELECT LOWER(CASE WHEN status = \'a\' THEN \'b\' ELSE status END), MEASURE(count) FROM mixed_view GROUP BY 1'],
+    ])('answers with the refusal when the SQL names a hidden cube in %s', async (_, sql) => {
+      const { status, text } = await cubesql(sql, LIMITED);
+
+      expect(status).toBe(403);
+      expect(JSON.parse(text)).toMatchObject({ error: REFUSAL.message, code: REFUSAL.code });
+      expect(driver.ran).toEqual([]);
+
+      const allowed = await cubesql(sql, {});
+      expect(allowed.status).toBe(200);
+      expect(allowed.rows.length).toBeGreaterThan(0);
+    });
+
+    test('keeps other errors as they are', async () => {
+      const { status, text } = await cubesql('SELECT nope FROM orders', LIMITED);
+
+      expect(status).toBe(200);
+      expect(JSON.parse(text).error).toContain('nope');
+    });
+
+    test('gives no data when the option throws', async () => {
+      check.mockRejectedValue(new Error('rules down'));
+
+      const { text, rows } = await cubesql('SELECT MEASURE(count) FROM orders', {});
+
+      expect(JSON.parse(text).error).toBeTruthy();
+      expect(rows).toEqual([]);
+      expect(driver.ran).toEqual([]);
+    });
+
+    test.each(['EXPLAIN', 'EXPLAIN ANALYZE'])('%s shows the SQL without its markers', async (explain) => {
+      const { text } = await cubesql(`${explain} ${JOIN}`, {});
+
+      expect(text).toContain('INNER JOIN');
+      expect(text).not.toContain('/*');
+    });
+  });
+
+  describe('Postgres port', () => {
+    /** Sends messages of the extended protocol one by one, which the client itself doesn't. */
+    const connect = async () => {
+      const client = new Client({ host: '127.0.0.1', port: pgPort, user: 'user', password: 'password', database: 'db' });
+      await client.connect();
+      const { connection } = client;
+      const events = ['parseComplete', 'bindComplete', 'errorMessage', 'dataRow', 'commandComplete', 'readyForQuery', 'portalSuspended', 'rowDescription'];
+      events.forEach(event => connection.removeAllListeners(event));
+      const seen = { rows: 0, error: undefined as string | undefined };
+      connection.on('dataRow', () => {
+        seen.rows += 1;
+      });
+      connection.on('errorMessage', (e: any) => {
+        seen.error = e.message;
+      });
+      const until = (...names: string[]) => new Promise<void>(resolve => {
+        const done = () => {
+          names.forEach(name => connection.removeListener(name, done));
+          resolve();
+        };
+        names.forEach(name => connection.once(name, done));
+      });
+
+      return {
+        bind: async (text: string) => {
+          connection.parse({ name: '', text });
+          connection.bind({ portal: 'portal', statement: '', values: [] });
+          const bound = until('bindComplete', 'errorMessage');
+          connection.flush();
+          await bound;
+        },
+        execute: async () => {
+          Object.assign(seen, { rows: 0, error: undefined });
+          connection.execute({ portal: 'portal', rows: 0 });
+          const executed = until('readyForQuery');
+          // The server sends an error only with the answer to this
+          connection.sync();
+          await executed;
+          return { ...seen };
+        },
+        close: () => client.end(),
+      };
+    };
+
+    test.each(SHAPES)('a portal with %s follows the access at the time it runs', async (_, sql) => {
+      const session = await connect();
+
+      try {
+        await session.bind(sql);
+        refusedOnPort = ['secret'];
+        const refused = await session.execute();
+
+        expect(refused.rows).toBe(0);
+        expect(refused.error).toContain(REFUSAL.message);
+        expect(driver.ran).toEqual([]);
+      } finally {
+        await session.close();
+      }
+
+      const restored = await connect();
+
+      try {
+        refusedOnPort = [];
+        await restored.bind(sql);
+        const { rows, error } = await restored.execute();
+
+        expect(error).toBeUndefined();
+        expect(rows).toBeGreaterThan(0);
+        expect(driver.ran.join('\n')).not.toContain('/*');
+      } finally {
+        await restored.close();
+      }
+    });
+
+    // It is planned anew, so the cube isn't there any more
+    test('a cursor follows the access at the time of its first fetch', async () => {
+      const client = new Client({ host: '127.0.0.1', port: pgPort, user: 'user', password: 'password', database: 'db' });
+      await client.connect();
+
+      try {
+        await client.query('BEGIN');
+        await client.query(`DECLARE cur CURSOR WITH HOLD FOR ${JOIN}`);
+        refusedOnPort = ['secret'];
+
+        await expect(client.query('FETCH 5 FROM cur')).rejects.toThrow(/not found/);
+        expect(driver.ran).toEqual([]);
+      } finally {
+        await client.end();
+      }
+    });
+  });
+
+  test('no marker is logged', async () => {
+    for (const [, sql] of SHAPES) {
+      await call('sql4sql', {}, { query: sql, disablePostProcessing: false });
+      const output = new Writable({ write: (_chunk, _, done) => done() });
+      await gateway.getSQLServer().execSql(sql, output, {});
+    }
+
+    expect(logged).toContain('t_secret');
+    expect(logged).not.toMatch(/\/\*[0-9a-f]{32}/);
   });
 });

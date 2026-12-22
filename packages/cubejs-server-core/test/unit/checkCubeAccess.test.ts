@@ -550,6 +550,50 @@ cubes:
       }
     });
 
+    // The SQL that runs is part of the cache keys
+    test.each([
+      ['a pushed-down query', PUSHED],
+      ['a grouped join', 'SELECT o.status, MEASURE(o.count) FROM orders o INNER JOIN (SELECT name FROM secret GROUP BY 1) s ON o.status = s.name GROUP BY 1'],
+      ['an ungrouped join', 'SELECT o.status, LOWER(s.name) AS n FROM orders o INNER JOIN (SELECT name FROM secret GROUP BY 1) s ON o.status = s.name'],
+      ['an IN subquery', 'SELECT status, MEASURE(count) FROM orders WHERE status IN (SELECT name FROM secret GROUP BY 1) GROUP BY 1'],
+      ['a union', 'SELECT status FROM orders GROUP BY 1 UNION ALL SELECT name FROM secret GROUP BY 1'],
+      ['an ungrouped query', 'SELECT LOWER(CASE WHEN status = \'a\' THEN \'b\' ELSE status END) AS s FROM orders'],
+      ['nested queries', 'SELECT LOWER(n) AS n, COUNT(*) AS c FROM (SELECT name AS n, MEASURE(total) AS t FROM secret GROUP BY 1) q WHERE t > 1 GROUP BY 1'],
+      ['a comment and a literal like a marker', `/*cube:00*/ ${PUSHED.replace('\'b\'', '\'/*cube:00*/\'')}`],
+    ])('runs the same queries as without the option: %s', async (_, sql) => {
+      const plain = createGateway(plainApi);
+      await plain.getSQLServer().init({});
+
+      try {
+        const ranBy = async (server: any) => {
+          executeQuery.mockClear();
+          const output = await run(sql, {}, server);
+          return { output, queries: executeQuery.mock.calls.map(([query]) => JSON.stringify({ ...query, requestId: undefined, context: undefined })) };
+        };
+        const checked = await ranBy(gateway);
+
+        expect(checked.queries.length).toBeGreaterThan(0);
+        expect(checked).toEqual(await ranBy(plain));
+      } finally {
+        await plain.getSQLServer().shutdown('fast');
+      }
+    });
+
+    test('sql4sql answers as without the option', async () => {
+      const plain = createGateway(plainApi);
+      await plain.getSQLServer().init({});
+
+      try {
+        const query = 'SELECT status FROM orders GROUP BY 1 UNION ALL SELECT name FROM secret GROUP BY 1';
+        const answers = await Promise.all([gateway, plain].map(server => call(server, 'sql4sql', {}, { query, disablePostProcessing: true })));
+
+        expect(answers[0].json).toContain('t_secret');
+        expect(answers[0]).toEqual(answers[1]);
+      } finally {
+        await plain.getSQLServer().shutdown('fast');
+      }
+    });
+
     test.each([
       ['getSqlFilters', {}], ['modifySqlFilters', { set: [] }], ['sql4sql', {}],
     ])('%s refuses SQL on a refused cube with the message and the code', async (method, props) => {

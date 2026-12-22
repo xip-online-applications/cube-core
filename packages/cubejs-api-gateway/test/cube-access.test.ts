@@ -4,6 +4,7 @@ import { DefaultEventEmitter } from '@cubejs-backend/event-emitter';
 import type { Request as NativeRequest, LoadRequestMeta } from '@cubejs-backend/native';
 
 import { ApiGateway, CheckCubeAccessFn, CubejsHandlerError, SQLServer, SubscriptionServer, UserError } from '../src';
+import { markCubes, readCubeMarkers } from '../src/cube-access';
 import type { ApiGatewayOptions } from '../src/types/gateway';
 import type { Query } from '../src/types/query';
 import { AdapterApiMock, compilerApi as compilerApiMock, DataSourceStorageMock } from './mocks';
@@ -335,14 +336,14 @@ describe('checkCubeAccess', () => {
     });
 
     test.each([
-      ['without the option', {}, {}],
-      ['for the SQL API, which plans with it', { checkCubeAccess: refuseSecret }, { sqlApi: true }],
-    ])('/v1/sql is whole %s', async (_, options, extraContext) => {
+      ['without the option', {}, {}, wideRollup.sql[0]],
+      ['for the SQL API, which plans with it', { checkCubeAccess: refuseSecret }, { sqlApi: true }, markCubes(wideRollup.sql[0] as string, ['Foo'])],
+    ])('/v1/sql is whole %s', async (_, options, extraContext, sql) => {
       const { apiGateway } = await withWideRollup(options);
 
       const { message } = await respond(res => apiGateway.sql({ query: OPEN_QUERY, context: { ...context, ...extraContext }, res }));
 
-      expect(message.sql).toEqual({ ...wideRollup, order: {} });
+      expect(message.sql).toEqual({ ...wideRollup, sql: [sql, wideRollup.sql[1]], order: {} });
     });
 
     test('/v1/load reports the rollups of the query, not those built for them', async () => {
@@ -470,8 +471,8 @@ describe('checkCubeAccess', () => {
     test.each([
       ['plain', { query: SECRET_QUERY }],
       ['streaming', { query: SECRET_QUERY, streaming: true }],
-      ['pushed down', { query: SECRET_QUERY, sqlQuery: ['SELECT 1', []] }],
-      ['pushed down and streaming', { query: SECRET_QUERY, sqlQuery: ['SELECT 1', []], streaming: true }],
+      ['pushed down', { query: SECRET_QUERY, sqlQuery: [markCubes('SELECT 1', ['Foo']), []] }],
+      ['pushed down and streaming', { query: SECRET_QUERY, sqlQuery: [markCubes('SELECT 1', ['Foo']), []], streaming: true }],
     ])('refuses a %s load', async (_, props) => {
       const { apiGateway, expectNothingRan } = await setup({ checkCubeAccess: refuseSecret });
 
@@ -482,6 +483,62 @@ describe('checkCubeAccess', () => {
       expect(status).toBe(403);
       expect(message).toMatchObject(REFUSAL);
       expectNothingRan();
+    });
+
+    describe('SQL that was planned earlier', () => {
+      const sqlApiContext = { ...context, sqlApi: true };
+
+      const load = async (props: object, checkCubeAccess: CheckCubeAccessFn | undefined = refuseSecret) => {
+        const all = await setup({ checkCubeAccess });
+        const answer = await respond(res => all.apiGateway.sqlApiLoad({
+          query: OPEN_QUERY, memberExpressions: true, context: sqlApiContext, res, apiType: 'sql', ...props,
+        } as any));
+        return { ...all, ...answer };
+      };
+
+      test.each([
+        ['its SQL', { sqlQuery: [`SELECT * FROM (${markCubes('SELECT 1', ['Foo'])}) UNION (${markCubes('SELECT 2', ['secret'])})`, []] }],
+        ['the SQL in its query', {
+          query: { ...OPEN_QUERY, subqueryJoins: [{ sql: markCubes('SELECT 2', ['secret']), on: '1 = 1', joinType: 'INNER', alias: 's' }] },
+          sqlQuery: [markCubes('SELECT 1', ['Foo']), []],
+        }],
+      ])('is refused for a cube of %s', async (_, props) => {
+        for (const streaming of [false, true]) {
+          const { status, message, expectNothingRan } = await load({ ...props, streaming });
+
+          expect(status).toBe(403);
+          expect(message).toMatchObject(REFUSAL);
+          expectNothingRan();
+        }
+      });
+
+      test.each([
+        ['no marker', 'SELECT 1'],
+        ['a comment like a marker', `/*${'0'.repeat(32)}:5b5d*/SELECT 1`],
+      ])('is refused with %s', async (_, sql) => {
+        const { status, expectNothingRan } = await load({ sqlQuery: [sql, []] }, async () => null);
+
+        expect(status).toBe(403);
+        expectNothingRan();
+      });
+
+      test('runs without its markers, and with every other comment', async () => {
+        const sql = `/*${'0'.repeat(32)}:5b5d*/SELECT '/*x:5b5d*/'`;
+
+        const { executeQuery, status } = await load({ sqlQuery: [markCubes(sql, ['Foo']), []] });
+        expect(status).toBeUndefined();
+        expect(executeQuery.mock.calls[0][0]).toMatchObject({ query: sql });
+
+        const { streamQuery } = await load({ sqlQuery: [markCubes(sql, ['Foo']), []], streaming: true });
+        expect((streamQuery.mock.calls as any)[0][0]).toMatchObject({ query: sql });
+      });
+
+      test('a cube name can not end its marker', () => {
+        const names = ['a*/b', "'; --", '$1$', 'é'];
+
+        expect(markCubes('SELECT 1', names)).toMatch(/^\/\*[0-9a-f]{32}:[0-9a-f]*\*\/SELECT 1$/);
+        expect(readCubeMarkers(markCubes('SELECT 1', names))).toEqual({ text: 'SELECT 1', cubes: names });
+      });
     });
 
     test('hands member expressions over evaluated', async () => {
@@ -529,7 +586,7 @@ describe('checkCubeAccess', () => {
 
       const answerOf = async (sql: string, answer: () => Promise<any>, option: CheckCubeAccessFn | undefined = refuseSecret) => {
         const all = await setup({ checkCubeAccess: option });
-        const compilers = { cubeEvaluator: { cubeNames: () => ['Foo', 'secret'] } };
+        const compilers = { cubeEvaluator: { cubeNames: () => ['Foo', 'secret'], cubeFromPath: () => ({}) } };
         all.compilerApi.getCompilers = async () => compilers;
         const { sqlServer } = all.apiGateway as any;
         ['sql4sql', 'rest4sql', 'getSqlFilters', 'setSqlFilters', 'describeSqlParams'].forEach(name => {
