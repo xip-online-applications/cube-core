@@ -211,10 +211,26 @@ describe('checkCubeAccess', () => {
 
     expect(res.body.data).toBeNull();
     expect(res.body.errors[0].message).toBe(REFUSAL.error);
+    expect(res.body.errors[0].extensions).toEqual({ code: REFUSAL.code });
     expectNothingRan();
   });
 
-  test('refuses a websocket subscription when access is gone at its next run', async () => {
+  test('other GraphQL errors have no extensions', async () => {
+    const { app } = await setup({
+      checkCubeAccess: async () => {
+        throw new Error('rules are not available');
+      },
+    });
+
+    const res = await request(app)
+      .post('/cubejs-api/graphql')
+      .set('Authorization', AUTHORIZATION)
+      .send({ query: '{ cube { foo { bar } } }' });
+
+    expect(res.body.errors[0]).not.toHaveProperty('extensions');
+  });
+
+  test('a websocket subscription follows the access of its caller at every run', async () => {
     let allowed = true;
     const { apiGateway, executeQuery } = await setup({
       checkCubeAccess: async (cubes, ctx, options) => (allowed ? null : refuseSecret(cubes, ctx, options)),
@@ -224,22 +240,31 @@ describe('checkCubeAccess', () => {
       sent.push(message);
     }, (apiGateway as any).subscriptionStore, async () => ({ accepted: true }), new DefaultEventEmitter());
     const send = (message: object) => server.processMessage('connection-1', JSON.stringify(message));
+    const tick = async () => {
+      sent.length = 0;
+      await server.processSubscriptions();
+      return JSON.parse(JSON.stringify(sent.filter(({ message }) => message)));
+    };
 
     await send({ authorization: AUTHORIZATION });
     await send({ messageId: '1', method: 'subscribe', params: { query: SECRET_QUERY } });
-    expect(executeQuery).toHaveBeenCalledTimes(1);
+    const [first] = JSON.parse(JSON.stringify(sent.filter(({ message }) => message)));
+    expect(first.status).toBe(200);
+    // The data is the same as before
+    expect(await tick()).toEqual([]);
+    expect(executeQuery).toHaveBeenCalledTimes(2);
 
     allowed = false;
-    sent.length = 0;
-    await server.processSubscriptions();
-    server.close();
+    const refused = await tick();
+    expect(refused).toEqual([expect.objectContaining({ messageId: '1', status: 403, message: expect.objectContaining(REFUSAL) })]);
+    expect(JSON.stringify(refused)).not.toContain('secret');
+    expect(executeQuery).toHaveBeenCalledTimes(2);
 
-    expect(executeQuery).toHaveBeenCalledTimes(1);
-    const [refused, ...others] = sent.filter(({ message }) => message);
-    expect(others).toEqual([]);
-    const sentMessage = JSON.parse(JSON.stringify(refused));
-    expect(sentMessage).toMatchObject({ messageId: '1', status: 403, message: REFUSAL });
-    expect(JSON.stringify(sentMessage)).not.toContain('secret');
+    allowed = true;
+    const [again] = await tick();
+    server.close();
+    expect(again).toMatchObject({ messageId: '1', status: 200 });
+    expect(again.message.data).toEqual(first.message.data);
   });
 
   describe('names of cubes the query did not touch', () => {
@@ -492,7 +517,68 @@ describe('checkCubeAccess', () => {
       );
       await respond(res => apiGateway.sql({ query: OPEN_QUERY, context: sqlContext, res }));
 
-      expect(checkCubeAccess).toHaveBeenCalledWith(['Foo'], sqlContext, { sqlApi: true });
+      await respond(res => apiGateway.sqlApiLoad({ query: OPEN_QUERY, context: sqlContext, res, apiType: 'sql' } as any));
+      await apiGateway.stream(sqlContext, OPEN_QUERY);
+
+      expect(checkCubeAccess).toHaveBeenCalledTimes(3);
+      checkCubeAccess.mock.calls.forEach(call => expect(call).toEqual([['Foo'], sqlContext, { sqlApi: true }]));
+    });
+
+    describe('calls that only plan SQL', () => {
+      const FAILED = { status: 'error', error: "Table or CTE with name 'secret' not found" };
+
+      const answerOf = async (sql: string, answer: () => Promise<any>, option: CheckCubeAccessFn | undefined = refuseSecret) => {
+        const all = await setup({ checkCubeAccess: option });
+        const compilers = { cubeEvaluator: { cubeNames: () => ['Foo', 'secret'] } };
+        all.compilerApi.getCompilers = async () => compilers;
+        const { sqlServer } = all.apiGateway as any;
+        ['sql4sql', 'rest4sql', 'getSqlFilters', 'setSqlFilters', 'describeSqlParams'].forEach(name => {
+          sqlServer[name] = jest.fn(answer);
+        });
+        const get = (endpoint: string, query: object) => request(all.app)
+          .get(`/cubejs-api/v1/${endpoint}`).set('Authorization', AUTHORIZATION).query(query as any);
+        return [
+          await get('sql', { format: 'sql', query: sql }),
+          await get('sql-filters', { query: sql }),
+          await all.post('sql-filters', { query: sql, set: [] }),
+          await all.post('convert-query', { input: 'sql', output: 'rest', query: sql }),
+          await all.post('cubesql/params', { query: sql }),
+        ];
+      };
+
+      test.each([
+        ['is reported', async () => FAILED],
+        ['is reported without a status', async () => ({ error: FAILED.error })],
+        ['is thrown', async () => {
+          throw new Error(FAILED.error);
+        }],
+      ])('refuse SQL that names a refused cube when the failure %s', async (_, answer) => {
+        for (const sql of ['SELECT * FROM secret', 'SELECT * FROM "Foo" JOIN "SECRET" ON 1 = 1']) {
+          for (const { status, body } of await answerOf(sql, answer)) {
+            expect([status, body]).toEqual([403, expect.objectContaining(REFUSAL)]);
+          }
+        }
+      });
+
+      test('ask as the SQL API, whose metadata they plan with', async () => {
+        const checkCubeAccess = jest.fn(refuseSecret);
+
+        await answerOf('SELECT * FROM secret', async () => FAILED, checkCubeAccess);
+
+        checkCubeAccess.mock.calls.forEach(([cubes, , options]) => expect([cubes, options]).toEqual([['secret'], { sqlApi: true }]));
+        expect(checkCubeAccess).toHaveBeenCalledTimes(5);
+      });
+
+      test('answer as without the option when no refused cube is named', async () => {
+        const statuses = (all: any[]) => all.map(({ status, body }) => [status, { ...body, requestId: undefined }]);
+
+        for (const [sql, answer] of [
+          ["SELECT 'secret' FROM Foo", async () => FAILED],
+          ['SELECT * FROM Foo', async () => ({ status: 'ok', sql: 'SELECT 1', filters: [] })],
+        ] as const) {
+          expect(statuses(await answerOf(sql, answer))).toEqual(statuses(await answerOf(sql, answer, async () => null)));
+        }
+      });
     });
   });
 

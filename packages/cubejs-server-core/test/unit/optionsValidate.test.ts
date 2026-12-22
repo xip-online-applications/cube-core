@@ -56,4 +56,23 @@ describe('validateOptions checkCubeAccess', () => {
   test('rejects anything else', () => {
     expect(() => validateOptions({ checkCubeAccess: true })).toThrow(/checkCubeAccess/);
   });
+
+  test('is refused with the legacy planner only', () => {
+    const before = process.env.CUBEJS_TESSERACT_SQL_PLANNER;
+    const checkCubeAccess = async (): Promise<null> => null;
+
+    try {
+      process.env.CUBEJS_TESSERACT_SQL_PLANNER = 'false';
+      expect(() => validateOptions({ checkCubeAccess })).toThrow(/"checkCubeAccess" needs the Tesseract SQL planner.*CUBEJS_TESSERACT_SQL_PLANNER/);
+      expect(() => validateOptions({})).not.toThrow();
+      process.env.CUBEJS_TESSERACT_SQL_PLANNER = 'true';
+      expect(() => validateOptions({ checkCubeAccess })).not.toThrow();
+    } finally {
+      if (before === undefined) {
+        delete process.env.CUBEJS_TESSERACT_SQL_PLANNER;
+      } else {
+        process.env.CUBEJS_TESSERACT_SQL_PLANNER = before;
+      }
+    }
+  });
 });

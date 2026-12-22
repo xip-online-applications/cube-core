@@ -972,6 +972,24 @@ ${tableCube('secret', [])}
       expect(planned.length).toBeGreaterThan(50);
     }, 60000);
 
+    test('the metadata counts for each member the cubes that a query on it touches', async () => {
+      const { members } = await (compilerApi as any).cubeAccessIndex(await compilerApi.getCompilers());
+      const counted: Record<string, string[]> = {};
+      const touched: Record<string, string[]> = {};
+
+      for (const { config } of await compilerApi.metaConfig({} as any, {})) {
+        for (const type of ['measures', 'dimensions', 'segments']) {
+          for (const { name } of config[type]) {
+            counted[name] = [...members.get(name)].sort();
+            touched[name] = await cubesOf({ [type]: [name] });
+          }
+        }
+      }
+
+      expect(counted).toEqual(touched);
+      expect(Object.keys(counted).length).toBeGreaterThan(50);
+    });
+
     test('tells patched measures of one view apart', async () => {
       const patched = (sourceMeasure: string): any => ({
         measures: [{

@@ -13,6 +13,16 @@ function rollupPaths(cubeEvaluator: any, cubeName: string, preAggregation: any):
 }
 
 /**
+ * The parts of a member definition that reach no other member, or do so by SQL that is read here.
+ * With any other part, such as a case, a sub query or a stage of its own, the planner has to tell.
+ */
+const PLAIN_PARTS = new Set([
+  'name', 'type', 'sql', 'filters', 'title', 'shortTitle', 'description', 'format', 'currency', 'meta', 'shown', 'public',
+  'primaryKey', 'primaryKeyShown', 'propagateFiltersToSubQuery', 'ownedByCube', 'aliasMember', 'aliases', 'granularities',
+  'drillMembers', 'drillMemberReferences', 'drillMembersGrouped', 'cumulative',
+]);
+
+/**
  * Collects every cube and view a planned query touches, for deciding who may run it: a missed
  * cube is a data leak, one too many only refuses a query.
  *
@@ -27,6 +37,9 @@ function rollupPaths(cubeEvaluator: any, cubeName: string, preAggregation: any):
 class QueryCubeNamesCollector {
   public readonly cubeNames = new Set<string>();
 
+  /** Whether the members that were read may reach more than reading their SQL tells. */
+  public needsPlan = false;
+
   // `any`: the evaluator is loosely typed
   private readonly cubeEvaluator: any;
 
@@ -38,6 +51,21 @@ class QueryCubeNamesCollector {
     this.query.allCubeNames.forEach(name => this.addCube(name));
     this.collectJoins();
     this.collectMembers();
+    this.collectFromCubes();
+  }
+
+  /** Collects for a query on one cube, or on one of its members. */
+  public collectPath(path: string): void {
+    if (this.cubeEvaluator.cubeExists(path)) {
+      this.addCube(path);
+    } else {
+      this.readMember(this.newMember(path));
+    }
+    this.collectFromCubes();
+  }
+
+  /** What every query on the collected cubes touches, whatever its members. */
+  private collectFromCubes(): void {
     this.collectIncludedCubes();
     this.collectDefaultFilters();
     this.collectLambdaRollups();
@@ -111,6 +139,9 @@ class QueryCubeNamesCollector {
       ...(instance ? { memberInstance: { path: instance.instancePath, cube: instance.targetCube } } : {}),
     });
 
+    this.needsPlan = this.needsPlan || reading.memberNames.some(name => (
+      Object.keys(this.resolveMember(name)?.definition || {}).some(part => !PLAIN_PARTS.has(part))
+    ));
     this.addCube(member.cube().name);
     [
       member.joinHint || [],
@@ -224,6 +255,23 @@ export function collectQueryCubeNames(query: BaseQuery, joins: JoinTree[]): stri
 export function haveRollupJoin(cubeEvaluator: any, cubeNames: string[]): boolean {
   return cubeNames.some(name => Object.values<any>(cubeEvaluator.preAggregationsForCube(name))
     .some(({ type }) => type === 'rollupJoin'));
+}
+
+/**
+ * The cubes and views that a query on `path`, a cube or one of its members, touches, as far as its
+ * SQL tells. That is all of them unless `needsPlan`.
+ *
+ * @param query one without members
+ */
+export function readCubeNames(query: BaseQuery, path: string): { cubeNames: string[], needsPlan: boolean } {
+  const collector = new QueryCubeNamesCollector(query, []);
+  collector.collectPath(path);
+  const cubeNames = [...collector.cubeNames];
+  return {
+    cubeNames,
+    // Several cubes are joined by a path that only the planner knows
+    needsPlan: collector.needsPlan || cubeNames.length > 1 || haveRollupJoin(query.cubeEvaluator, cubeNames),
+  };
 }
 
 /**

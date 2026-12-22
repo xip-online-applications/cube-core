@@ -76,7 +76,8 @@ type QueryRewriteFn =
 type CubeAccessRefusal = { cubes: string[]; code: string; message: string };
 
 /**
- * The cubes the caller may not use, or null. `cubes` holds every cube a request touches.
+ * All of `cubes` the caller may not use, or null. `cubes` holds every cube a request touches, and
+ * for metadata every cube and view of the model: the refused ones are left out of it.
  * `sqlApi`: the Postgres connection or /v1/cubesql. The client gets `message` and `code`,
  * the refused cubes are only logged.
  */
