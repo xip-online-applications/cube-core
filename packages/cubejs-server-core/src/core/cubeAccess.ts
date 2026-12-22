@@ -101,6 +101,11 @@ export class MetaAccessFilter {
 
   private readonly refusedNames: Set<string>;
 
+  // By what they are made of, which is the same object for all callers with the same policies
+  private readonly filteredCubes = new WeakMap<any[], any[]>();
+
+  private readonly filteredDefinitions = new WeakMap<any[], Record<string, any>>();
+
   public constructor(refused: string[], private readonly index: CubeAccessIndex) {
     this.refused = new Set(refused);
     // Views that include a refused cube are as hidden as the cube itself
@@ -110,6 +115,19 @@ export class MetaAccessFilter {
 
   /** The cubes of `metaConfig`. The compiled objects are shared, so what changes is copied. */
   public cubes(cubes: any[]): any[] {
+    const filtered = this.filteredCubes.get(cubes) || this.filterCubes(cubes);
+    this.filteredCubes.set(cubes, filtered);
+    return filtered;
+  }
+
+  /** What the extended metadata shows of the definitions of `cubes`, a result of `cubes()`. */
+  public definitions(definitions: Record<string, any>, cubes: any[]): Record<string, any> {
+    const filtered = this.filteredDefinitions.get(cubes) || this.filterDefinitions(definitions, cubes);
+    this.filteredDefinitions.set(cubes, filtered);
+    return filtered;
+  }
+
+  private filterCubes(cubes: any[]): any[] {
     const hasMembers = (config: any) => MEMBER_TYPES.some(type => config[type]?.length);
 
     return cubes
@@ -142,8 +160,7 @@ export class MetaAccessFilter {
     })).filter(({ views, includes }) => views.length || includes.length);
   }
 
-  /** What the extended metadata shows of the definitions of `cubes`, a result of `cubes()`. */
-  public definitions(definitions: Record<string, any>, cubes: any[]): Record<string, any> {
+  private filterDefinitions(definitions: Record<string, any>, cubes: any[]): Record<string, any> {
     return Object.fromEntries(cubes.map(({ config }): [string, any] => {
       const definition = definitions[config.name];
       const members = Object.fromEntries(MEMBER_TYPES.map((type): [string, any] => [

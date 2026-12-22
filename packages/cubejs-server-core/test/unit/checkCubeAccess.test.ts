@@ -308,6 +308,83 @@ describe('checkCubeAccess outside of queries', () => {
     expect((await call(gateway, 'cancelQuery', LIMITED, { requestId: 'request-1' })).json).not.toContain('wide');
   });
 
+  describe('the index of the model', () => {
+    const buildsOf = (api: CompilerApi) => jest.spyOn(api as any, 'buildCubeAccessIndex');
+
+    test('is built once for concurrent callers, and not while nothing is refused', async () => {
+      const api = createApi({ checkCubeAccess: refuseListed });
+      const builds = buildsOf(api);
+
+      try {
+        await api.metaConfig(contextOf({}), {});
+        expect(builds).not.toHaveBeenCalled();
+
+        await Promise.all([1, 2, 3].map(user => api.metaConfig(contextOf({ ...LIMITED, user }), {})));
+        expect(builds).toHaveBeenCalledTimes(1);
+      } finally {
+        api.dispose();
+      }
+    });
+
+    test('lets other work run while it is built', async () => {
+      const api = createApi({ checkCubeAccess: refuseListed });
+      await api.getCompilers();
+      // Each look at the clock is one slice later
+      let now = Date.now();
+      const clock = jest.spyOn(Date, 'now').mockImplementation(() => {
+        now += 20;
+        return now;
+      });
+      let turns = 0;
+      let timer: NodeJS.Immediate;
+      const count = () => {
+        turns += 1;
+        timer = setImmediate(count);
+      };
+      timer = setImmediate(count);
+
+      try {
+        await api.metaConfig(contextOf(LIMITED), {});
+        expect(turns).toBeGreaterThan(5);
+      } finally {
+        clock.mockRestore();
+        clearImmediate(timer);
+        api.dispose();
+      }
+    });
+
+    test('is of one model when the model changes while it is built', async () => {
+      let version = '1';
+      const content = () => (version === '1' ? SHOP : SHOP.replace(/sql: "\{customers\.name\}"/, 'sql: "{secret.name}"'));
+      const api = new CompilerApi(
+        { localPath: () => '/mock/path', dataSchemaFiles: async () => [{ fileName: 'model.yml', content: content() }] },
+        async () => 'postgres',
+        { logger: () => {}, sqlCache: true, checkCubeAccess: refuseListed, schemaVersion: () => version } as any // eslint-disable-line @typescript-eslint/no-empty-function
+      );
+      const namesOf = (cubes: any[]) => cubes.find(({ config }) => config.name === 'orders').config.dimensions.map((d: any) => d.name);
+
+      try {
+        await api.getCompilers();
+        const before = api.metaConfig(contextOf(LIMITED), {});
+        await new Promise(resolve => setImmediate(resolve));
+        version = '2';
+        const after = api.metaConfig(contextOf(LIMITED), {});
+
+        expect(namesOf(await before)).toContain('orders.customer_name');
+        expect(namesOf(await after)).not.toContain('orders.customer_name');
+      } finally {
+        api.dispose();
+      }
+    });
+  });
+
+  test('metadata is filtered once per set of refused cubes', async () => {
+    const cubesOf = async (securityContext: object) => compilerApi.metaConfig(contextOf(securityContext), {});
+
+    expect(await cubesOf({ ...LIMITED, user: 1 })).toBe(await cubesOf({ ...LIMITED, user: 2 }));
+    expect(await cubesOf({ refused: ['customers'] })).not.toBe(await cubesOf(LIMITED));
+  });
+
   test('a rollup without a refresh key of its own counts for those of all its cubes', async () => {
     const model = `
 cubes:

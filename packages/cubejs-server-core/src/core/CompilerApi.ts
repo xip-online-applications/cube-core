@@ -37,6 +37,12 @@ import {
 } from './queryCubeNames';
 import { getSharedCompilerCaches, SHARED_COMPILER_CACHES_MAX } from './SharedCompilerCaches';
 
+/** How long the access index is built before other work gets its turn. */
+const INDEX_SLICE_MS = 20;
+
+/** The sets of refused cubes per model for which the metadata is kept: one per combination of rights in use. */
+const META_ACCESS_FILTERS_MAX = 16;
+
 type Context = any;
 
 export interface CompilerApiOptions {
@@ -703,6 +709,17 @@ export class CompilerApi {
     const names: string[] = [...cubeEvaluator.cubeNames()]
       .sort((a, b) => Number(!!cubeEvaluator.cubeFromPath(a).isView) - Number(!!cubeEvaluator.cubeFromPath(b).isView));
 
+    // Planning a member takes milliseconds, and a large model has thousands of them
+    let sliceEnd = Date.now() + INDEX_SLICE_MS;
+    const letOthersRun = async () => {
+      if (Date.now() >= sliceEnd) {
+        await new Promise(resolve => {
+          setImmediate(resolve);
+        });
+        sliceEnd = Date.now() + INDEX_SLICE_MS;
+      }
+    };
+
     for (const cubeName of names) {
       const cube = cubeEvaluator.cubeFromPath(cubeName);
       cubes.set(cubeName, read(cubeName).cubeNames);
@@ -710,6 +727,7 @@ export class CompilerApi {
       for (const type of ['measures', 'dimensions', 'segments']) {
         for (const member of Object.keys(cube[type] || {})) {
           const path = `${cubeName}.${member}`;
+          await letOthersRun();
 
           try {
             const { cubeNames, needsPlan } = read(path);
@@ -766,7 +784,18 @@ export class CompilerApi {
     context: Context
   ): Promise<{ filter: MetaAccessFilter, refused: string[] } | null> {
     const refused = await this.refusedCubes(compilers, context);
-    return refused.length ? { refused, filter: new MetaAccessFilter(refused, await this.cubeAccessIndex(compilers)) } : null;
+    if (!refused.length) {
+      return null;
+    }
+
+    const index = await this.cubeAccessIndex(compilers);
+    const filters: LRUCache<string, MetaAccessFilter> = compilers.compilerCache.cache(
+      ['metaAccessFilters'], () => new LRUCache({ max: META_ACCESS_FILTERS_MAX })
+    );
+    const key = JSON.stringify(refused);
+    const filter = filters.get(key) || new MetaAccessFilter(refused, index);
+    filters.set(key, filter);
+    return { refused, filter };
   }
 
   /** The cubes that each of these pre-aggregations reads, undefined for one the model doesn't have. */
