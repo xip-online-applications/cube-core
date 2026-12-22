@@ -38,6 +38,7 @@ class QueryCubeNamesCollector {
     this.query.allCubeNames.forEach(name => this.addCube(name));
     this.collectJoins();
     this.collectMembers();
+    this.collectIncludedCubes();
     this.collectDefaultFilters();
     this.collectLambdaRollups();
   }
@@ -60,6 +61,15 @@ class QueryCubeNamesCollector {
     ];
     [query.options.joinHints || []].flat().forEach(hint => this.addPath(hint));
     members.forEach(member => this.readMember(member));
+  }
+
+  /** A view counts for all cubes it includes, also when the query uses members of one of them. */
+  private collectIncludedCubes(): void {
+    for (const cubeName of this.cubeNames) {
+      for (const { path, memberPath } of this.cubeEvaluator.cubeFromPath(cubeName).includedMembers || []) {
+        this.addPath(path || memberPath);
+      }
+    }
   }
 
   /** Every default filter of a view counts, also one that a filter of this query releases. */

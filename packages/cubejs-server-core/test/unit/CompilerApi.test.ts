@@ -594,8 +594,8 @@ cube('guarded', {
       ['a member that reads through a join alias', { dimensions: ['orders.buyer_country'] }, ['countries', 'orders', 'people']],
       ['a long member path without an alias', { dimensions: ['orders.customers.name'] }, ['customers', 'orders']],
       ['join hints', { measures: ['orders.count'], joinHints: [['orders', 'customers', 'regions']] }, ['customers', 'orders', 'regions']],
-      ['a view with the cubes behind its member', { measures: ['sales.count'] }, ['orders', 'sales']],
-      ['the join path of a view', { dimensions: ['sales.regions_name'] }, ['customers', 'orders', 'regions', 'sales']],
+      ['a view with every cube it includes', { measures: ['sales.count'] }, ['couriers', 'orders', 'regions', 'sales']],
+      ['the join path of a view', { dimensions: ['sales.regions_name'] }, ['couriers', 'customers', 'orders', 'regions', 'sales']],
       ['a subquery dimension with the joins inside it', { dimensions: ['customers.invoice_count'] }, ['accounts', 'customers', 'invoices']],
       ['the joins of several facts', {
         measures: ['visits.count', 'signups.count'], dimensions: ['regions.name'],
@@ -603,7 +603,7 @@ cube('guarded', {
       ['the grain a multi-stage measure adds', { measures: ['orders.amount_by_region'] }, ['customers', 'orders', 'regions']],
       ['the filter a multi-stage measure adds', { measures: ['orders.amount_in_region'] }, ['customers', 'orders', 'regions']],
       ['the order of a rank measure', { measures: ['orders.courier_rank'], dimensions: ['orders.status'] }, ['couriers', 'orders']],
-      ['the grain a multi-stage measure adds behind a view', { measures: ['sales.amount_by_region'] }, ['customers', 'orders', 'regions', 'sales']],
+      ['the grain a multi-stage measure adds behind a view', { measures: ['sales.amount_by_region'] }, ['couriers', 'customers', 'orders', 'regions', 'sales']],
       ['the branches of a measure case', { measures: ['orders.amount_if_paid'] }, ['couriers', 'orders']],
       ['the branches of a dimension case', { dimensions: ['orders.contact'] }, ['customers', 'orders']],
       ['the format of a measure', { measures: ['orders.amount_formatted'] }, ['couriers', 'orders']],
@@ -983,8 +983,8 @@ ${tableCube('secret', [])}
         }],
       });
 
-      expect(await cubesOf(patched('sales.count'))).toEqual(['orders', 'sales']);
-      expect(await cubesOf(patched('sales.couriers_count'))).toEqual(['couriers', 'orders', 'sales']);
+      expect(await cubesOf(patched('sales.count'))).toEqual(['couriers', 'orders', 'regions', 'sales']);
+      expect(await cubesOf(patched('sales.regions_count'))).toEqual(['couriers', 'customers', 'orders', 'regions', 'sales']);
     });
 
     test.each(PLANNERS)('a patched measure does not change its source measure ($planner)', async ({ native }) => {
