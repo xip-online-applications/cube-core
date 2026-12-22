@@ -4,6 +4,7 @@ import { ApiGateway } from '@cubejs-backend/api-gateway';
 import type { CheckCubeAccessFn } from '@cubejs-backend/api-gateway';
 import { Writable } from 'stream';
 import { CompilerApi } from '../../src/core/CompilerApi';
+import { REFUSAL, SHOP } from './cubeAccessShop';
 
 // A rollup, drill members and time dimensions that reach a cube the query itself doesn't
 const MODEL = `
@@ -125,156 +126,6 @@ describe('checkCubeAccess with a compiled model', () => {
   });
 });
 
-// `secret` is the refused cube. It is reached by a join, members, drill members, rollups, a refresh
-// key, a lambda rollup, two views, a view group and the join path to `regions`.
-const SHOP = `
-cubes:
-  - name: orders
-    sql_table: t_orders
-    title: Sold
-    refresh_key:
-      sql: SELECT MAX(at) FROM secret
-    joins:
-      - name: secret
-        sql: "{CUBE}.secret_id = {secret}.id"
-        relationship: many_to_one
-      - name: customers
-        sql: "{CUBE}.customer_id = {customers}.id"
-        relationship: many_to_one
-    dimensions:
-      - name: id
-        sql: id
-        type: number
-        primary_key: true
-      - name: status
-        sql: status
-        type: string
-      - name: at
-        sql: at
-        type: time
-      - name: secret_name
-        sql: "{secret.name}"
-        type: string
-      - name: hidden_kind
-        case:
-          when:
-            - sql: "{secret.name} = 'a'"
-              label: A
-          else:
-            label: B
-        type: string
-      - name: region_name
-        sql: "{regions.name}"
-        type: string
-      - name: customer_name
-        sql: "{customers.name}"
-        type: string
-    segments:
-      - name: open
-        sql: "{CUBE}.status = 'open'"
-      - name: secret_only
-        sql: "{secret.name} IS NOT NULL"
-    measures:
-      - name: count
-        type: count
-        drill_members: [CUBE.status, secret.name, CUBE.secret_name]
-      - name: secret_total
-        sql: "{secret.total} / {CUBE.count}"
-        type: number
-    hierarchies:
-      - name: place
-        levels: [status, secret_name]
-      - name: hidden_place
-        levels: [secret_name]
-    pre_aggregations:
-      - name: plain
-        dimensions: [CUBE.status]
-        measures: [CUBE.count]
-      - name: wide
-        dimensions: [CUBE.status, secret.name]
-        measures: [CUBE.count]
-      - name: calculated
-        dimensions: [CUBE.region_name]
-        measures: [CUBE.count]
-      - name: refreshed
-        dimensions: [CUBE.id]
-        measures: [CUBE.count]
-        refresh_key:
-          sql: SELECT MAX(at) FROM secret
-  - name: customers
-    sql_table: t_customers
-    dimensions:
-      - name: id
-        sql: id
-        type: number
-        primary_key: true
-      - name: name
-        sql: name
-        type: string
-    measures:
-      - name: count
-        type: count
-  - name: secret
-    sql_table: t_secret
-    joins:
-      - name: regions
-        sql: "{CUBE}.region_id = {regions}.id"
-        relationship: many_to_one
-    dimensions:
-      - name: id
-        sql: id
-        type: number
-        primary_key: true
-      - name: name
-        sql: name
-        type: string
-    measures:
-      - name: total
-        sql: total
-        type: sum
-    pre_aggregations:
-      - name: main
-        dimensions: [CUBE.name]
-        measures: [CUBE.total]
-  - name: regions
-    sql_table: t_regions
-    dimensions:
-      - name: id
-        sql: id
-        type: number
-        primary_key: true
-      - name: name
-        sql: name
-        type: string
-views:
-  - name: open_view
-    cubes:
-      - join_path: orders
-        includes: [count, status]
-  - name: secret_view
-    cubes:
-      - join_path: secret
-        includes: '*'
-  - name: mixed_view
-    cubes:
-      - join_path: orders
-        includes: [count, status]
-      - join_path: orders.secret
-        prefix: true
-        includes: [name]
-view_groups:
-  - name: all_views
-    includes:
-      - open_view
-      - mixed_view
-      - name: nested
-        includes: [secret_view]
-  - name: hidden_views
-    views: [secret_view]
-`;
-
-const REFUSAL = { code: 'DATASET_ACCESS_DENIED', message: "You don't have access to this data." };
-
 /** Refuses the cubes that the security context lists. */
 const refuseListed = jest.fn(async (cubes: string[], { securityContext }: any) => {
   const refused = cubes.filter(cube => (securityContext?.refused || []).includes(cube));
@@ -288,7 +139,7 @@ describe('checkCubeAccess outside of queries', () => {
   const createApi = (options: object = {}) => new CompilerApi(
     { localPath: () => '/mock/path', dataSchemaFiles: async () => [{ fileName: 'model.yml', content: SHOP }] },
     async () => 'postgres',
-    { logger: () => {}, sqlCache: true, ...options } // eslint-disable-line @typescript-eslint/no-empty-function
+    { logger: () => {}, sqlCache: true, allowUngroupedWithoutPrimaryKey: true, ...options } // eslint-disable-line @typescript-eslint/no-empty-function
   );
 
   const executeQuery = jest.fn(async (_query: any) => ({ data: [{ orders__count: 1 }] }));
@@ -442,133 +293,76 @@ describe('checkCubeAccess outside of queries', () => {
     expect(await statusOf('open_view.count')).toBeUndefined();
   });
 
-  describe('pre-aggregations', () => {
-    const refreshScheduler = {
-      preAggregationsWithRefreshSql: jest.fn(async (_: any, { preAggregations }: any) => {
-        const infos = await compilerApi.preAggregations();
-        return infos.filter(({ id }) => preAggregations.some((p: any) => p.id === id));
-      }),
-      preAggregationPartitions: jest.fn(async (): Promise<any[]> => []),
-      buildPreAggregations: jest.fn(async () => true),
-      postBuildJobs: jest.fn(async () => ['token']),
-      getBuildJobsStatus: jest.fn(async (): Promise<any[]> => []),
-      getCachedBuildJobs: jest.fn(async (_: any, tokens: string[]) => tokens.map(token => ({
-        token,
-        job: { preagg: token, context: { securityContext: {} }, status: 'done', target: `t_${token}`, dataSource: 'default' },
-      }))),
-    };
+  test('the queue and cancelled queries show no SQL of a refused rollup', async () => {
+    const items = ['orders.plain', 'orders.wide', 'orders.gone'].map(id => ({ queryKey: `key ${id}`, query: { preAggregation: { preAggregationId: id } } }));
+    const gateway = createGateway(compilerApi, { checkCubeAccess: refuseListed });
+    gateway.getAdapterApi = async () => ({
+      getPreAggregationQueueStates: async () => items,
+      cancelPreAggregationQueriesFromQueue: async () => items,
+      cancelQueryByRequestId: async () => [...items, { queryKey: 'key SELECT 1', query: { query: 'SELECT 1' } }],
+    });
 
-    const gatewayWithScheduler = (api: CompilerApi, options: object) => Object.assign(
-      createGateway(api, {
-        ...options,
-        refreshScheduler: () => refreshScheduler,
-        contextToApiScopes: async () => ['jobs'],
-      }), { event: jest.fn() }
+    expect((await call(gateway, 'getPreAggregationsInQueue', LIMITED)).message).toEqual({ result: [items[0]] });
+    expect((await call(gateway, 'cancelPreAggregationsFromQueue', LIMITED, { query: { queryKeys: ['a'], dataSource: 'default' } })).message)
+      .toEqual({ result: [items[0]] });
+    expect((await call(gateway, 'cancelQuery', LIMITED, { requestId: 'request-1' })).json).not.toContain('wide');
+  });
+
+  test('a rollup without a refresh key of its own counts for those of all its cubes', async () => {
+    const model = `
+cubes:
+  - name: visits
+    sql_table: visits
+    joins:
+      - name: shops
+        sql: "{CUBE}.shop_id = {shops}.id"
+        relationship: many_to_one
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+    measures:
+      - name: count
+        type: count
+    pre_aggregations:
+      - name: keyless
+        dimensions: [shops.name]
+        measures: [CUBE.count]
+      - name: keyed
+        dimensions: [shops.name]
+        measures: [CUBE.count]
+        refresh_key:
+          every: 1 hour
+  - name: shops
+    sql_table: shops
+    refresh_key:
+      sql: SELECT MAX(at) FROM secret
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: name
+        sql: name
+        type: string
+  - name: secret
+    sql_table: secret
+`;
+    const api = new CompilerApi(
+      { localPath: () => '/mock/path', dataSchemaFiles: async () => [{ fileName: 'model.yml', content: model }] },
+      async () => 'postgres',
+      { logger: () => {}, sqlCache: true } // eslint-disable-line @typescript-eslint/no-empty-function
     );
 
-    const limitedGateway = () => gatewayWithScheduler(compilerApi, { checkCubeAccess: refuseListed });
-
-    const jobs = async (gateway: any, body: object, securityContext: object = LIMITED) => {
-      const json = jest.fn();
-      const status = jest.fn();
-      await gateway.preAggregationsJobs(
-        { body, context: contextOf(securityContext), header: (): undefined => undefined }, { json, status }
-      );
-      return { message: json.mock.calls[0][0], status: status.mock.calls[0]?.[0] };
-    };
-
-    beforeEach(() => Object.values(refreshScheduler).forEach(fn => fn.mockClear()));
-
-    test('the list leaves out those that use a refused cube', async () => {
-      const { message, json } = await call(limitedGateway(), 'getPreAggregations', LIMITED);
-
-      expect(message.preAggregations.map((p: any) => p.id)).toEqual(['orders.plain']);
-      expect(json).not.toMatch(NAMES_SECRET);
-      expect(refuseListed).toHaveBeenCalledTimes(1);
-
-      const plain = await call(gatewayWithScheduler(plainApi, {}), 'getPreAggregations', LIMITED);
-      expect(plain.message.preAggregations.map((p: any) => p.id)).toEqual(
-        ['orders.plain', 'orders.wide', 'orders.calculated', 'orders.refreshed', 'secret.main']
-      );
-    });
-
-    const versionEntry = { content_version: 'c', structure_version: 's', table_name: 't', last_updated_at: 1 };
-    const endpoints: [string, (id: string) => object][] = [
-      ['getPreAggregationPartitions', id => ({ preAggregations: [{ id: 'orders.plain' }, { id }] })],
-      ['getPreAggregationPreview', id => ({ preAggregationId: id, timezone: 'UTC', versionEntry })],
-      ['buildPreAggregations', id => ({ preAggregations: [{ id: 'orders.plain' }, { id }] })],
-    ];
-
-    test.each(endpoints.flatMap(([method, query]) => (
-      ['secret.main', 'orders.wide', 'orders.calculated', 'orders.refreshed'].map(id => [method, id, query(id)] as const)
-    )))('%s refuses %s', async (method, _, query) => {
-      const { message, status } = await call(limitedGateway(), method, LIMITED, { query });
-
-      expect(status).toBe(403);
-      expect(message).toMatchObject({ error: REFUSAL.message, code: REFUSAL.code });
-      expect(refreshScheduler.preAggregationPartitions).not.toHaveBeenCalled();
-      expect(refreshScheduler.buildPreAggregations).not.toHaveBeenCalled();
-    });
-
-    test('buildPreAggregations runs an allowed one', async () => {
-      const { message } = await call(limitedGateway(), 'buildPreAggregations', LIMITED, { query: { preAggregations: [{ id: 'orders.plain' }] } });
-
-      expect(message).toEqual({ result: true });
-    });
-
-    test('an empty list of ids means all, so it is refused', async () => {
-      const { status } = await call(limitedGateway(), 'buildPreAggregations', LIMITED, { query: { preAggregations: [] } });
-
-      expect(status).toBe(403);
-    });
-
-    test.each([
-      ['by id', { preAggregations: ['orders.wide'] }],
-      ['by cube', { cubes: ['secret'] }],
-      ['by naming none', {}],
-    ])('a job is refused when it selects a refused one %s', async (_, selector) => {
-      for (const dryRun of [false, true]) {
-        const { message, status } = await jobs(limitedGateway(), {
-          action: 'post', selector: { contexts: [{ securityContext: {} }], timezones: ['UTC'], dryRun, ...selector },
-        });
-
-        expect(status).toBe(403);
-        expect(message).toMatchObject({ code: REFUSAL.code });
-      }
-      expect(refreshScheduler.postBuildJobs).not.toHaveBeenCalled();
-      expect(refreshScheduler.getBuildJobsStatus).not.toHaveBeenCalled();
-    });
-
-    test('a job on an allowed one is posted, and its status can be read', async () => {
-      const selector = { contexts: [{ securityContext: {} }], timezones: ['UTC'], preAggregations: ['orders.plain'] };
-
-      expect((await jobs(limitedGateway(), { action: 'post', selector })).message).toEqual(['token']);
-      expect((await jobs(limitedGateway(), { action: 'get', tokens: ['orders.plain'] })).message).toEqual([
-        expect.objectContaining({ token: 'orders.plain', status: 'done' }),
-      ]);
-    });
-
-    test('the status of a job on a refused one is refused', async () => {
-      const { message, status } = await jobs(limitedGateway(), { action: 'get', tokens: ['orders.plain', 'orders.wide'] });
-
-      expect(status).toBe(403);
-      expect(message).toMatchObject({ code: REFUSAL.code });
-    });
-
-    test('the queue and cancelled queries show no SQL of a refused one', async () => {
-      const items = ['orders.plain', 'orders.wide'].map(id => ({ queryKey: `key ${id}`, query: { preAggregation: { preAggregationId: id } } }));
-      const gateway = limitedGateway();
-      gateway.getAdapterApi = async () => ({
-        getPreAggregationQueueStates: async () => items,
-        cancelPreAggregationQueriesFromQueue: async () => items,
-        cancelQueryByRequestId: async () => [...items, { queryKey: 'key SELECT 1', query: { query: 'SELECT 1' } }],
-      });
-
-      expect((await call(gateway, 'getPreAggregationsInQueue', LIMITED)).message).toEqual({ result: [items[0]] });
-      expect((await call(gateway, 'cancelPreAggregationsFromQueue', LIMITED, { query: { queryKeys: ['a'], dataSource: 'default' } })).message)
-        .toEqual({ result: [items[0]] });
-      expect((await call(gateway, 'cancelQuery', LIMITED, { requestId: 'request-1' })).json).not.toContain('wide');
-    });
+    try {
+      const [keyless, keyed, unknown] = await api.getPreAggregationCubeNames(['visits.keyless', 'visits.keyed', '__proto__']);
+      expect(keyless.sort()).toEqual(['secret', 'shops', 'visits']);
+      expect(keyed.sort()).toEqual(['shops', 'visits']);
+      expect(unknown).toBeUndefined();
+    } finally {
+      api.dispose();
+    }
   });
 
   test('a GraphQL query on a refused cube fails, also after an allowed caller ran it', async () => {
@@ -618,7 +412,7 @@ describe('checkCubeAccess outside of queries', () => {
 
     afterAll(() => gateway.getSQLServer().shutdown('fast'));
 
-    const run = async (sql: string, securityContext: object) => {
+    const run = async (sql: string, securityContext: object, server = gateway) => {
       let output = '';
       const stream: any = new Writable({
         write(chunk, _, callback) {
@@ -626,7 +420,7 @@ describe('checkCubeAccess outside of queries', () => {
           callback();
         },
       });
-      await gateway.getSQLServer().execSql(sql, stream, securityContext).catch((e: any) => {
+      await server.getSQLServer().execSql(sql, stream, securityContext).catch((e: any) => {
         output += e.message;
       });
       return output;

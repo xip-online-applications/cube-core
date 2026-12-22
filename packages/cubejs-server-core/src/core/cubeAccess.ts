@@ -1,4 +1,3 @@
-import type { CubeAccessRefusal } from '@cubejs-backend/api-gateway';
 import type { PreAggregationInfo } from '@cubejs-backend/schema-compiler';
 
 const MEMBER_TYPES = ['measures', 'dimensions', 'segments'];
@@ -36,28 +35,15 @@ export function cubesNamedIn(definition: any, cubeNames: Iterable<string>): stri
 }
 
 /**
- * The names in a refusal that belong to the model, sorted. Throws when there are none: metadata
- * can't leave out what it isn't told, and must not show it instead.
+ * The cubes a pre-aggregation reads: those of its references, its rollups, and any its SQL names.
+ *
+ * @param refreshKeyOf the refresh key of a cube
  */
-export function refusedCubeNames(refusal: CubeAccessRefusal | null, cubeNames: string[]): string[] {
-  if (refusal === null) {
-    return [];
-  }
-  if (!refusal) {
-    throw new Error(`checkCubeAccess must return a refusal or null, but it returned ${refusal}`);
-  }
-  const refused = Array.isArray(refusal.cubes) ? cubeNames.filter(name => refusal.cubes.includes(name)) : [];
-  if (!refused.length) {
-    throw new Error('checkCubeAccess must return the refused cubes in `cubes`');
-  }
-  return refused.sort();
-}
-
-/** The cubes a pre-aggregation reads: those of its references, its rollups, and any its SQL names. */
 export function preAggregationCubeNames(
   info: PreAggregationInfo,
   infos: Map<string, PreAggregationInfo>,
   { cubes, members }: Pick<CubeAccessIndex, 'cubes' | 'members'>,
+  refreshKeyOf: (cube: string) => unknown,
 ): string[] {
   const read = new Set<string>();
   const seen = new Set<string>();
@@ -99,6 +85,10 @@ export function preAggregationCubeNames(
     addPath(current.cube);
     addReferences(current.references);
     cubesNamedIn(current.preAggregation, cubes.keys()).forEach(name => read.add(name));
+    if (!current.preAggregation.refreshKey) {
+      // Then it is refreshed by those of its cubes, which its partitions show
+      cubesNamedIn([...read].map(refreshKeyOf), cubes.keys()).forEach(name => read.add(name));
+    }
   };
 
   addInfo(info);

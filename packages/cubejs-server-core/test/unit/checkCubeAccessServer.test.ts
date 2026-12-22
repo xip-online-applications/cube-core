@@ -1,0 +1,281 @@
+import { createRequire } from 'module';
+import { createServer } from 'net';
+import type { AddressInfo, Server } from 'net';
+import { BaseDriver } from '@cubejs-backend/query-orchestrator';
+import type { CheckCubeAccessFn } from '@cubejs-backend/api-gateway';
+import { CubejsServerCore } from '../../src';
+import { REFUSAL, SHOP } from './cubeAccessShop';
+
+const { Client } = createRequire(require.resolve('@cubejs-backend/native'))('pg');
+const ofGateway = createRequire(require.resolve('@cubejs-backend/api-gateway'));
+const express = ofGateway('express');
+const jwt = ofGateway('jsonwebtoken');
+
+// The driver stands in for one database, not for Cube Store
+const MODEL = SHOP.replace(/( +)- name: (plain|inherited|wide|calculated|refreshed|main)\n/g, '$&$1  external: false\n');
+
+const NAMES_SECRET = /secret|hidden|mixed_view/i;
+
+class ShopDriver extends BaseDriver {
+  public ran: string[] = [];
+
+  private readonly tables: string[] = [];
+
+  public async testConnection() {
+    // Nothing to connect to
+  }
+
+  public readOnly() {
+    return false;
+  }
+
+  public async query(sql: string): Promise<any[]> {
+    // Those of refresh keys also run in the background, for an earlier query
+    if (!/refresh_key/.test(sql)) {
+      this.ran.push(sql);
+    }
+    if (/secret_main/.test(sql)) {
+      return [{ secret__total: 1 }];
+    }
+    return /MAX\(at\)|refresh_key/i.test(sql) ? [{ refresh_key: 'KEY' }] : [{ c: 1, x: 'row' }];
+  }
+
+  public async createSchemaIfNotExists() {
+    // Tables live in memory
+  }
+
+  public async loadPreAggregationIntoTable(table: string, sql: string): Promise<unknown[]> {
+    this.ran.push(sql);
+    this.tables.push(table.split('.').pop()!);
+    return [];
+  }
+
+  public async getTablesQuery() {
+    return this.tables.map(name => ({ table_name: name })) as any;
+  }
+
+  public async dropTable() {
+    // Kept, as nothing reads the list afterwards
+  }
+
+  public async tableColumnTypes() {
+    return [{ name: 'x', type: 'text' }];
+  }
+}
+
+const freePort = () => new Promise<number>(resolve => {
+  const server = createServer().listen(0, '127.0.0.1', () => {
+    const { port } = server.address() as AddressInfo;
+    server.close(() => resolve(port));
+  });
+});
+
+/** The gateway, scheduler, orchestrator, native layer and Postgres port of a server; only the database is a fake. */
+describe('checkCubeAccess with a server', () => {
+  const LIMITED = { refused: ['secret'] };
+  const REFUSED_ALL = { refused: ['orders', 'customers', 'secret', 'regions', 'open_view', 'secret_view', 'mixed_view'] };
+  const versionEntry = { content_version: 'c', structure_version: 's', table_name: 't', last_updated_at: 1 };
+
+  let driver: ShopDriver;
+  let gateway: any;
+  let server: Server;
+  let pgPort: number;
+  // What users of the Postgres port are refused; the others have it in their security context
+  let refusedOnPort: string[];
+  let logged: string;
+
+  const check: jest.Mock<ReturnType<CheckCubeAccessFn>, Parameters<CheckCubeAccessFn>> = jest.fn();
+  const refuseListed: CheckCubeAccessFn = async (cubes, { securityContext }: any) => {
+    const list = securityContext?.port ? refusedOnPort : securityContext?.refused || [];
+    const refused = cubes.filter(cube => list.includes(cube));
+    return refused.length ? { cubes: refused, ...REFUSAL } : null;
+  };
+
+  beforeAll(async () => {
+    process.env.CUBEJS_CACHE_AND_QUEUE_DRIVER = 'memory';
+    process.env.CUBEJS_DB_TYPE = 'postgres';
+    process.env.CUBEJS_PRE_AGGREGATIONS_BUILDER = 'true';
+    driver = new ShopDriver();
+    pgPort = await freePort();
+    const core: any = new CubejsServerCore({
+      apiSecret: 'secret',
+      driverFactory: () => driver,
+      repositoryFactory: () => ({
+        localPath: () => '/mock/path',
+        dataSchemaFiles: async () => [{ fileName: 'model.yml', content: MODEL }],
+      }),
+      logger: (message: string, params: any) => {
+        logged += `${message} ${JSON.stringify(params)}\n`;
+      },
+      checkCubeAccess: check,
+      contextToApiScopes: async () => ['graphql', 'meta', 'data', 'sql', 'jobs'],
+      scheduledRefreshTimer: false,
+      telemetry: false,
+      devServer: false,
+    } as any);
+    gateway = core.apiGateway();
+    const app = express();
+    app.use(express.json());
+    await core.initApp(app);
+    await new Promise<void>(resolve => {
+      server = app.listen(0, '127.0.0.1', resolve);
+    });
+    await gateway.getSQLServer().init({
+      pgSqlPort: pgPort,
+      checkSqlAuth: async () => ({ password: 'password', securityContext: { port: true } }),
+    });
+  }, 60000);
+
+  afterAll(async () => {
+    await gateway.getSQLServer().shutdown('fast');
+    await new Promise(resolve => server.close(resolve));
+    delete process.env.CUBEJS_CACHE_AND_QUEUE_DRIVER;
+    delete process.env.CUBEJS_DB_TYPE;
+    delete process.env.CUBEJS_PRE_AGGREGATIONS_BUILDER;
+  });
+
+  beforeEach(() => {
+    check.mockReset().mockImplementation(refuseListed);
+    refusedOnPort = [];
+    logged = '';
+    driver.ran = [];
+  });
+
+  const contextOf = (securityContext: object) => ({ requestId: 'request-1', securityContext });
+
+  const call = async (method: string, securityContext: object, props: object = {}) => {
+    const res = jest.fn();
+    await gateway[method]({ ...props, context: contextOf(securityContext), res });
+    const [message, extra] = res.mock.calls[0];
+    return { message, status: extra?.status, json: JSON.stringify(message) };
+  };
+
+  const jobs = async (body: object, securityContext: object = LIMITED) => {
+    const json = jest.fn();
+    const status = jest.fn();
+    await gateway.preAggregationsJobs(
+      { body, context: contextOf(securityContext), header: (): undefined => undefined }, { json, status }
+    );
+    return { message: json.mock.calls[0][0], status: status.mock.calls[0]?.[0] };
+  };
+
+  const idsOf = (infos: any[]) => infos.map(({ id }) => id);
+
+  describe('pre-aggregations', () => {
+    test('the list leaves out those that use a refused cube', async () => {
+      const { message, json } = await call('getPreAggregations', LIMITED);
+
+      expect(idsOf(message.preAggregations)).toEqual(['orders.plain']);
+      expect(json).not.toMatch(NAMES_SECRET);
+      expect(check).toHaveBeenCalledTimes(1);
+      expect(idsOf((await call('getPreAggregations', {})).message.preAggregations)).toHaveLength(6);
+    });
+
+    test.each([{}, { metaOnly: true }, { cacheOnly: true }])('the list is empty for who may see none, with %j', async (props) => {
+      expect((await call('getPreAggregations', REFUSED_ALL, props)).message).toEqual({ preAggregations: [] });
+    });
+
+    test('partitions of an allowed one name no refused cube', async () => {
+      const { message, json } = await call('getPreAggregationPartitions', LIMITED, { query: { preAggregations: [{ id: 'orders.plain' }] } });
+
+      expect(message.preAggregationPartitions).toHaveLength(1);
+      expect(message.preAggregationPartitions[0].partitions).toHaveLength(1);
+      expect(json).not.toMatch(NAMES_SECRET);
+    });
+
+    const UNKNOWN = ['__proto__', 'constructor', 'orders.nope', 'secret.nope', 'nope'];
+    const endpoints: [string, (id: string) => object][] = [
+      ['getPreAggregationPartitions', id => ({ preAggregations: [{ id }] })],
+      ['getPreAggregationPreview', id => ({ preAggregationId: id, timezone: 'UTC', versionEntry })],
+      ['buildPreAggregations', id => ({ preAggregations: [{ id }] })],
+    ];
+
+    test.each(endpoints)('%s refuses unknown ids like those of a refused cube', async (method, query) => {
+      const refused = await call(method, LIMITED, { query: query('secret.main') });
+
+      expect(refused).toMatchObject({ status: 403, message: { error: REFUSAL.message, code: REFUSAL.code } });
+      // The last one has a refresh key of its cube, which reads the refused one
+
+      for (const id of [...UNKNOWN, 'orders.wide', 'orders.calculated', 'orders.refreshed', 'orders.inherited']) {
+        expect([id, await call(method, LIMITED, { query: query(id) })]).toEqual([id, refused]);
+      }
+      expect(driver.ran).toEqual([]);
+    });
+
+    test.each(endpoints)('%s refuses unknown ids also to who may use every cube', async (method, query) => {
+      for (const id of UNKNOWN) {
+        const { status } = await call(method, {}, { query: query(id) });
+        expect([id, status]).toEqual([id, 403]);
+      }
+      expect(driver.ran).toEqual([]);
+    });
+
+    test('an allowed one is built, and its preview read', async () => {
+      const query = { preAggregations: [{ id: 'orders.plain' }] };
+      expect((await call('buildPreAggregations', LIMITED, { query })).message).toEqual({ result: true });
+
+      const { message } = await call('getPreAggregationPartitions', LIMITED, { query });
+      const { status } = await call('getPreAggregationPreview', LIMITED, {
+        query: {
+          preAggregationId: 'orders.plain',
+          timezone: 'UTC',
+          versionEntry: { ...versionEntry, table_name: message.preAggregationPartitions[0].partitions[0].tableName },
+        },
+      });
+      expect(status).toBeUndefined();
+    });
+
+    test('an empty list of ids means all, so it is refused', async () => {
+      expect((await call('buildPreAggregations', LIMITED, { query: { preAggregations: [] } })).status).toBe(403);
+      expect((await call('getPreAggregationPartitions', LIMITED, { query: { preAggregations: [] } })).status).toBe(403);
+      expect((await call('getPreAggregationPartitions', {}, { query: { preAggregations: [] } })).message.preAggregationPartitions).toHaveLength(6);
+    });
+
+    const jobOn = (selector: object) => ({
+      action: 'post', selector: { contexts: [{ securityContext: {} }], timezones: ['UTC'], ...selector },
+    });
+
+    test.each([
+      ['a refused id', { preAggregations: ['secret.main'] }],
+      ['a refused id outside of its data source', { preAggregations: ['secret.main'], dataSources: ['other'] }],
+      ['a refused cube', { cubes: ['secret'] }],
+      ['all by naming none', {}],
+      ['the id __proto__', { preAggregations: ['__proto__'] }],
+      ['an unknown id', { preAggregations: ['orders.nope'] }],
+      ['an unknown id with an allowed one', { preAggregations: ['orders.plain', 'secret.nope'] }],
+      ['an unknown cube', { cubes: ['nope'] }],
+    ])('a job on %s is refused', async (_, selector) => {
+      for (const dryRun of [false, true]) {
+        expect(await jobs(jobOn({ dryRun, ...selector }))).toMatchObject({
+          status: 403, message: { error: REFUSAL.message, code: REFUSAL.code },
+        });
+      }
+      expect(driver.ran).toEqual([]);
+    });
+
+    test('a job on an allowed one is posted, and its status can be read', async () => {
+      const { message: tokens } = await jobs(jobOn({ preAggregations: ['orders.plain'] }));
+      expect(tokens).toHaveLength(1);
+
+      const { message } = await jobs({ action: 'get', tokens });
+      expect(message).toEqual([expect.objectContaining({ token: tokens[0], selector: expect.objectContaining({ preAggregations: ['orders.plain'] }) })]);
+      expect(JSON.stringify(message)).not.toMatch(NAMES_SECRET);
+      expect((await jobs({ action: 'get', tokens }, REFUSED_ALL)).status).toBe(403);
+    });
+
+    test('run-scheduled-refresh names no refused cube, also when it fails', async () => {
+      const queryingOptions = { timezones: ['UTC'], concurrency: 1, workerIndices: [0] };
+      const { message } = await call('runScheduledRefresh', LIMITED, { queryingOptions });
+      expect(JSON.stringify(message)).not.toMatch(NAMES_SECRET);
+
+      const query = jest.spyOn(driver, 'query').mockRejectedValue(new Error('relation "t_secret" does not exist'));
+
+      try {
+        const failed = await call('runScheduledRefresh', LIMITED, { queryingOptions: { ...queryingOptions, timezones: ['Europe/Paris'] } });
+        expect(failed.json).not.toMatch(NAMES_SECRET);
+      } finally {
+        query.mockRestore();
+      }
+    });
+  });
+});

@@ -28,10 +28,10 @@ import { LRUCache } from 'lru-cache';
 import { NativeInstance } from '@cubejs-backend/native';
 import { disposedProxy, getEnv, memoizeByObject } from '@cubejs-backend/shared';
 import type { SchemaFileRepository } from '@cubejs-backend/shared';
-import { CheckCubeAccessFn, NormalizedQuery, MemberExpression } from '@cubejs-backend/api-gateway';
+import { CheckCubeAccessFn, NormalizedQuery, MemberExpression, refusedCubeNames } from '@cubejs-backend/api-gateway';
 import { DriverCapabilities } from '@cubejs-backend/base-driver';
 import { DbTypeInternalFn, DialectClassFn, LoggerFn } from './types';
-import { CubeAccessIndex, cubesNamedIn, MetaAccessFilter, preAggregationCubeNames, refusedCubeNames } from './cubeAccess';
+import { CubeAccessIndex, cubesNamedIn, MetaAccessFilter, preAggregationCubeNames } from './cubeAccess';
 import {
   collectQueryCubeNames, haveRollupJoin, matchedRollupJoinCubes, NO_PRE_AGGREGATION, readCubeNames, recordJoins,
 } from './queryCubeNames';
@@ -737,15 +737,17 @@ export class CompilerApi {
     return {
       cubes,
       members,
-      preAggregations: new Map([...infos].map(([id, info]) => [id, preAggregationCubeNames(info, infos, { cubes, members })])),
+      preAggregations: new Map([...infos].map(([id, info]) => [id, preAggregationCubeNames(
+        info, infos, { cubes, members }, cube => cubeEvaluator.cubeFromPath(cube).refreshKey
+      )])),
     };
   }
 
-  /** The cubes that the `checkCubeAccess` option refuses the caller, asked in one call for all of the model. */
-  public async getRefusedCubeNames(context: Context): Promise<string[]> {
-    return this.refusedCubes(await this.getCompilers({ requestId: context?.requestId }), context);
+  public async getCubeNames(): Promise<string[]> {
+    return (await this.getCompilers()).cubeEvaluator.cubeNames();
   }
 
+  /** The cubes that the `checkCubeAccess` option refuses the caller, asked in one call for all of the model. */
   protected async refusedCubes(compilers: Compilers, context: Context): Promise<string[]> {
     const { checkCubeAccess } = this.options;
     if (!checkCubeAccess) {
@@ -767,16 +769,10 @@ export class CompilerApi {
     return refused.length ? { refused, filter: new MetaAccessFilter(refused, await this.cubeAccessIndex(compilers)) } : null;
   }
 
-  /**
-   * The cubes that these pre-aggregations read, by id. An id the model doesn't have counts for
-   * the cube it names.
-   */
-  public async getPreAggregationCubeNames(ids: string[]): Promise<Record<string, string[]>> {
-    const compilers = await this.getCompilers();
-    const { cubes, preAggregations } = await this.cubeAccessIndex(compilers);
-    return Object.fromEntries(ids.map(id => [
-      id, preAggregations.get(id) || id.split('.').slice(0, 1).filter(name => cubes.has(name)),
-    ]));
+  /** The cubes that each of these pre-aggregations reads, undefined for one the model doesn't have. */
+  public async getPreAggregationCubeNames(ids: string[]): Promise<(string[] | undefined)[]> {
+    const { preAggregations } = await this.cubeAccessIndex(await this.getCompilers());
+    return ids.map(id => preAggregations.get(id));
   }
 
   protected async getGroupsFromContext(context: Context): Promise<Set<string>> {

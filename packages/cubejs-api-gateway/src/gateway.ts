@@ -45,6 +45,7 @@ import {
 } from './types/enums';
 import {
   BaseRequest,
+  CubeAccessRefusal,
   RequestContext,
   ExtendedRequestContext,
   Request,
@@ -106,6 +107,7 @@ import {
   remapToQueryAdapterFormat,
 } from './query';
 import { cachedHandler } from './cached-handler';
+import { refusedCubeNames } from './cube-access';
 import {
   CompletionInput,
   describeFailure,
@@ -1376,6 +1378,11 @@ class ApiGateway {
       const preAggregations = await this.preAggregationsWithin<any>(
         await compilerApi.preAggregations(), ({ id }) => id, context
       );
+      if (!preAggregations.length) {
+        // The scheduler takes an empty list for all of them
+        res({ preAggregations: [] });
+        return;
+      }
 
       const refreshTimezones = this.scheduledRefreshTimeZones ? await this.scheduledRefreshTimeZones(context) : [];
       const preAggregationsWithRefreshSql = await this.refreshScheduler()
@@ -1459,7 +1466,7 @@ class ApiGateway {
         this.parseQueryParam(query),
         { timezones: refreshTimezones.length > 0 ? refreshTimezones : undefined }
       );
-      await this.assertPreAggregationAccess(query.preAggregations, context);
+      await this.assertNamedPreAggregationAccess(query.preAggregations, context);
       const orchestratorApi = await this.getAdapterApi(context);
       const compilerApi = await this.getCompilerApi(context);
 
@@ -1521,7 +1528,7 @@ class ApiGateway {
     try {
       query = normalizeQueryPreAggregationPreview(this.parseQueryParam(query));
       const { preAggregationId, versionEntry, timezone } = query;
-      await this.assertPreAggregationAccess([{ id: preAggregationId }], context);
+      await this.assertNamedPreAggregationAccess([{ id: preAggregationId }], context);
 
       const orchestratorApi = await this.getAdapterApi(context);
 
@@ -1556,7 +1563,7 @@ class ApiGateway {
 
     try {
       query = normalizeQueryPreAggregations(this.parseQueryParam(query));
-      await this.assertPreAggregationAccess(query.preAggregations, context);
+      await this.assertNamedPreAggregationAccess(query.preAggregations, context);
       const result = await this.refreshScheduler()
         .buildPreAggregations(
           context,
@@ -1694,13 +1701,13 @@ class ApiGateway {
       (config) => this.preAggregationsJobContext(req, config.securityContext, context.requestId)
     );
     if (this.options.checkCubeAccess) {
-      const cubes = await Promise.all(jobContexts.map(async (jobContext) => {
-        const compiler = await this.getCompilerApi(await jobContext);
-        const selected = await compiler.preAggregations(preAggregationFilters(selector));
-        return this.preAggregationCubes(compiler, selected.map(({ id }) => id));
+      const models = await Promise.all(jobContexts.map(async (jobContext) => {
+        const compilerApi = await this.getCompilerApi(await jobContext);
+        const selected = await compilerApi.preAggregations(preAggregationFilters(selector));
+        return { compilerApi, ids: selected.map(({ id }) => id) };
       }));
       // Of the caller: the security contexts of the jobs are theirs to choose
-      await this.assertCubesAllowed(cubes.flat(), context);
+      await this.assertPreAggregationAccess(models, context, selector);
     }
 
     const promise = Promise.all(
@@ -1813,10 +1820,11 @@ class ApiGateway {
     };
 
     if (this.options.checkCubeAccess) {
-      const cubes = await Promise.all(jobs.map(async ({ job }) => (
-        job ? this.preAggregationCubes(await this.getCompilerApi(await jobContext(job.context.securityContext)), [job.preagg]) : []
-      )));
-      await this.assertCubesAllowed(cubes.flat(), context);
+      const models = await Promise.all(jobs.flatMap(({ job }) => (job ? [job] : [])).map(async (job) => ({
+        compilerApi: await this.getCompilerApi(await jobContext(job.context.securityContext)),
+        ids: [job.preagg],
+      })));
+      await this.assertPreAggregationAccess(models, context);
     }
 
     const response: PreAggJobStatusItem[] = await Promise.all(
@@ -2201,44 +2209,87 @@ class ApiGateway {
     return cubes;
   }
 
-  /** Throws a 403 with the message and the code of the option when it refuses any of `cubes`. */
-  private async assertCubesAllowed(
+  /** Asks the option about `cubes`. Without the option, nothing is refused. */
+  private async cubeAccessRefusal(
     cubes: string[],
     context: RequestContext,
     sqlApi: boolean = context.sqlApi === true
-  ): Promise<void> {
+  ): Promise<CubeAccessRefusal | null> {
     const { checkCubeAccess } = this.options;
-    if (!checkCubeAccess) {
-      return;
-    }
-
-    const refusal = await checkCubeAccess([...new Set(cubes)], context, { sqlApi });
-    if (refusal === null) {
-      return;
-    }
+    const refusal = checkCubeAccess ? await checkCubeAccess([...new Set(cubes)], context, { sqlApi }) : null;
     // A forgotten return value must not grant access
-    if (!refusal) {
+    if (!refusal && refusal !== null) {
       throw new Error(`checkCubeAccess must return a refusal or null, but it returned ${refusal}`);
     }
-
-    // The cube names are for this log only: the client gets the message and the code
-    this.log({ type: 'Cube Access Refused', cubes: refusal.cubes, code: refusal.code, sqlApi }, context);
-    throw new CubejsHandlerError(403, 'Forbidden', refusal.message, undefined, refusal.code);
+    return refusal;
   }
 
-  private async preAggregationCubes(compilerApi: any, ids: string[]): Promise<string[]> {
-    return Object.values<string[]>(await compilerApi.getPreAggregationCubeNames(ids)).flat();
+  /** The error for a refusal. The cube names are for the log only: the client gets the message and the code. */
+  private cubeAccessError(
+    { cubes, code, message }: Omit<CubeAccessRefusal, 'code'> & { code?: string },
+    context: RequestContext,
+    sqlApi: boolean = context.sqlApi === true
+  ): CubejsHandlerError {
+    this.log({ type: 'Cube Access Refused', cubes, code, sqlApi }, context);
+    return new CubejsHandlerError(403, 'Forbidden', message, undefined, code);
   }
 
-  /** Refuses pre-aggregations that read a refused cube. Naming none means all, as it does for the scheduler. */
-  private async assertPreAggregationAccess(
+  /** Throws a 403 with the message and the code of the option when it refuses any of `cubes`. */
+  private async assertCubesAllowed(cubes: string[], context: RequestContext, sqlApi?: boolean): Promise<void> {
+    const refusal = await this.cubeAccessRefusal(cubes, context, sqlApi);
+    if (refusal) {
+      throw this.cubeAccessError(refusal, context, sqlApi);
+    }
+  }
+
+  /** For the ids in a request. Naming none means all, as it does for the scheduler. */
+  private async assertNamedPreAggregationAccess(
     preAggregations: { id: string }[] | undefined,
     context: RequestContext
   ): Promise<void> {
     if (this.options.checkCubeAccess) {
       const compilerApi = await this.getCompilerApi(context);
-      const named = preAggregations?.length ? preAggregations : await compilerApi.preAggregations();
-      await this.assertCubesAllowed(await this.preAggregationCubes(compilerApi, named.map(({ id }) => id)), context);
+      const ids = (preAggregations?.length ? preAggregations : await compilerApi.preAggregations()).map(({ id }) => id);
+      await this.assertPreAggregationAccess([{ compilerApi, ids }], context, { preAggregations: ids });
+    }
+  }
+
+  /**
+   * Refuses pre-aggregations that read a refused cube, asking the option once for the models of all.
+   *
+   * @param named what the request names. What no model has is refused as well, with the same
+   * answer: else the difference would tell a caller which refused ones exist.
+   */
+  private async assertPreAggregationAccess(
+    models: { compilerApi: any, ids: string[] }[],
+    context: RequestContext,
+    named: Pick<PreAggsSelector, 'preAggregations' | 'cubes'> = {}
+  ): Promise<void> {
+    const cubeNames: string[] = (await Promise.all(models.map(({ compilerApi }) => compilerApi.getCubeNames()))).flat();
+    const refusal = await this.cubeAccessRefusal(cubeNames, context);
+    const refused = new Set(refusedCubeNames(refusal, cubeNames));
+
+    const isAllowed = async ({ compilerApi, ids }: { compilerApi: any, ids: string[] }) => {
+      const known = named.preAggregations?.length ? (await compilerApi.preAggregations()).map(({ id }) => id) : [];
+      const namedHere = (named.preAggregations || []).filter(id => known.includes(id));
+      if (!refusal) {
+        return { namedHere, allowed: true };
+      }
+      const cubes: (string[] | undefined)[] = await compilerApi.getPreAggregationCubeNames([...ids, ...namedHere]);
+      return { namedHere, allowed: cubes.every(names => names && !names.some(name => refused.has(name))) };
+    };
+    const results = await Promise.all(models.map(isAllowed));
+    const known = new Set(results.flatMap(({ namedHere }) => namedHere));
+
+    if (
+      results.some(({ allowed }) => !allowed) ||
+      named.preAggregations?.some(id => !known.has(id)) ||
+      named.cubes?.some(name => !cubeNames.includes(name) || refused.has(name))
+    ) {
+      throw this.cubeAccessError(
+        refusal || { cubes: [], message: 'You don\'t have access to this pre-aggregation, or it doesn\'t exist.' },
+        context
+      );
     }
   }
 
@@ -2252,18 +2303,15 @@ class ApiGateway {
       return items;
     }
     const compilerApi = await this.getCompilerApi(context);
-    const refused = new Set<string>(await compilerApi.getRefusedCubeNames(context));
+    const cubeNames: string[] = await compilerApi.getCubeNames();
+    const refused = new Set(refusedCubeNames(await this.cubeAccessRefusal(cubeNames, context), cubeNames));
     if (!refused.size) {
       return items;
     }
-    const ids = items.map(idOf).filter((id): id is string => !!id);
-    const cubes: Record<string, string[]> = await compilerApi.getPreAggregationCubeNames(ids);
+    const cubes: (string[] | undefined)[] = await compilerApi.getPreAggregationCubeNames(items.map(item => idOf(item) || ''));
 
-    return items.filter(item => {
-      const id = idOf(item);
-      // Without cubes it isn't of this model, so nothing says that the caller may see it
-      return id && cubes[id].length && !cubes[id].some(cube => refused.has(cube));
-    });
+    // One without cubes isn't of this model, so nothing says that the caller may see it
+    return items.filter((_, i) => cubes[i] && !cubes[i].some(cube => refused.has(cube)));
   }
 
   private async queueItemsWithin(items: any[], context: RequestContext): Promise<any[]> {

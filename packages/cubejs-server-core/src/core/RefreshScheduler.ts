@@ -442,10 +442,8 @@ export class RefreshScheduler {
     queryingOptions: PreAggregationsQueryingOptions
   ) {
     const compilerApi = await this.serverCore.getCompilerApi(context);
-    const preAggregationsQueryingOptions = queryingOptions.preAggregations.reduce((obj, p) => {
-      obj[p.id] = p;
-      return obj;
-    }, {} as Record<string, PreAggregationsQueryingOptions['preAggregations'][number]>);
+    // Not by assignment, which loses the id `__proto__`: no ids would mean all pre-aggregations
+    const preAggregationsQueryingOptions = Object.fromEntries(queryingOptions.preAggregations.map(p => [p.id, p]));
 
     const preAggregations = await compilerApi.preAggregations({
       preAggregationIds: Object.keys(preAggregationsQueryingOptions)
