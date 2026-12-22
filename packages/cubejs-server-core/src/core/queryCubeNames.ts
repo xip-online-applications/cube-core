@@ -1,6 +1,6 @@
 import { BaseQuery, UserError } from '@cubejs-backend/schema-compiler';
 
-type JoinTree = NonNullable<BaseQuery['join']>;
+type JoinTree = ReturnType<BaseQuery['joinGraph']['recordJoins']>[number];
 
 /** An id no rollup has: with it as `preAggregationId`, a query is planned as if there were none. */
 export const NO_PRE_AGGREGATION = 'none';
@@ -30,7 +30,7 @@ class QueryCubeNamesCollector {
   // `any`: the evaluator is loosely typed
   private readonly cubeEvaluator: any;
 
-  public constructor(private readonly query: BaseQuery) {
+  public constructor(private readonly query: BaseQuery, private readonly joins: JoinTree[]) {
     this.cubeEvaluator = query.cubeEvaluator;
   }
 
@@ -43,22 +43,7 @@ class QueryCubeNamesCollector {
   }
 
   private collectJoins(): void {
-    const { query } = this;
-    const planned = query.joinGraph.recordJoins(() => {
-      if (query.useNativeSqlPlanner) {
-        // Plans the joins like the SQL build does, without rendering the SQL
-        try {
-          query.findPreAggregationForQueryRust();
-        } catch (e: any) {
-          throw e.name === 'TesseractUserError' ? new UserError(e.message) : e;
-        }
-      } else {
-        // Not buildSqlAndParams(), whose cached result would ask for no join
-        query.buildParamAnnotatedSql();
-      }
-    });
-
-    for (const { root, joins } of [query.join, ...planned].filter((tree): tree is JoinTree => !!tree)) {
+    for (const { root, joins } of [this.query.join, ...this.joins].filter((tree): tree is JoinTree => !!tree)) {
       this.addCube(root);
       joins.forEach(({ from, to, originalFrom, originalTo }) => (
         [from, to, originalFrom, originalTo].forEach(name => this.addCube(name))
@@ -195,9 +180,32 @@ class QueryCubeNamesCollector {
   }
 }
 
-/** @param query planned with `NO_PRE_AGGREGATION`: from a rollup, not every cube is joined */
-export function collectQueryCubeNames(query: BaseQuery): string[] {
-  const collector = new QueryCubeNamesCollector(query);
+/**
+ * The joins the planner asks for to build the SQL of `query`. Create it with
+ * `NO_PRE_AGGREGATION`: from a rollup, not every cube of the query is joined.
+ */
+export function recordJoins(query: BaseQuery): JoinTree[] {
+  // Else the legacy planner still tries all rollups, and the joins of those are no part of the query
+  query.preAggregations.setNativePreAggregationResult(undefined, undefined);
+
+  return query.joinGraph.recordJoins(() => {
+    if (query.useNativeSqlPlanner) {
+      // Plans the joins like the SQL build does, without rendering the SQL
+      try {
+        query.findPreAggregationForQueryRust();
+      } catch (e: any) {
+        throw e.name === 'TesseractUserError' ? new UserError(e.message) : e;
+      }
+    } else {
+      // Not buildSqlAndParams(), whose cached result would ask for no join
+      query.buildParamAnnotatedSql();
+    }
+  });
+}
+
+/** @param joins those of `recordJoins` for the same query */
+export function collectQueryCubeNames(query: BaseQuery, joins: JoinTree[]): string[] {
+  const collector = new QueryCubeNamesCollector(query, joins);
   collector.collect();
   return [...collector.cubeNames];
 }

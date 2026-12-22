@@ -511,10 +511,11 @@ cube('guarded', {
 });
 `;
 
-    const createApi = (files: () => { fileName: string, content: string }[], schemaVersion = () => '1') => new CompilerApi(
+    const createApi = (files: () => { fileName: string, content: string }[], schemaVersion = () => '1', dbType: 'postgres' | 'sqlite' = 'postgres') => new CompilerApi(
       { localPath: () => '/mock/path', dataSchemaFiles: async () => files() },
-      async () => 'postgres',
+      async () => dbType,
       {
+        externalDbType: 'cubestore',
         logger: () => {}, // eslint-disable-line @typescript-eslint/no-empty-function
         sqlCache: true,
         schemaVersion,
@@ -685,8 +686,8 @@ cube('guarded', {
         type: sum
 ${extra}`;
 
-    const withModel = async (content: string, run: (api: CompilerApi) => Promise<void>) => {
-      const api = createApi(() => [{ fileName: 'model.yml', content }]);
+    const withModel = async (content: string, run: (api: CompilerApi) => Promise<void>, dbType?: 'sqlite') => {
+      const api = createApi(() => [{ fileName: 'model.yml', content }], undefined, dbType);
 
       try {
         await run(api);
@@ -815,6 +816,7 @@ ${tableCube('secret', [], `    pre_aggregations:${rollup('CUBE.id, CUBE.name')}`
         const names = async (query: any) => [...await api.getQueryCubeNames({ timezone: 'UTC', ...query })].sort();
 
         expect(await names({ measures: ['jobs.count'] })).toEqual(['jobs']);
+
         for (const query of [
           { measures: ['jobs.total'], dimensions: ['jobs.name'] },
           { measures: ['jobs.total'], dimensions: ['jobs.name', 'secret.name'] },
@@ -824,6 +826,103 @@ ${tableCube('secret', [], `    pre_aggregations:${rollup('CUBE.id, CUBE.name')}`
           await expectSqlWithin(api, query, ['jobs', 'secret']);
         }
       });
+    }, 60000);
+
+    test.each(PLANNERS)('includes both sides of a rollup join across data sources ($planner)', async ({ native }) => {
+      const cube = (name: string, joins: string[], rest: string) => tableCube(name, joins, rest)
+        .replace('sql: "{CUBE}.secret_id = {secret}.id"', 'sql: "{CUBE.secret_id} = {secret.id}"')
+        .replace('    measures:\n      - name: count', `      - name: secret_id
+        sql: secret_id
+        type: number
+    measures:
+      - name: count`);
+
+      await withPlanner(native, () => withModel(`
+cubes:
+${cube('jobs', ['secret'], `    pre_aggregations:
+      - name: joined
+        type: rollup_join
+        external: true
+        dimensions: [CUBE.name, secret.name]
+        measures: [CUBE.total]
+        rollups: [secret.main, CUBE.main]
+      - name: main
+        external: true
+        dimensions: [CUBE.name, CUBE.secret_id]
+        measures: [CUBE.total]`)}
+${cube('secret', [], `    data_source: other
+    pre_aggregations:
+      - name: main
+        external: true
+        dimensions: [CUBE.id, CUBE.name]`)}
+`, async (api) => {
+        const query: any = { timezone: 'UTC', measures: ['jobs.total'], dimensions: ['jobs.name', 'secret.name'] };
+        const names = await api.getQueryCubeNames(query);
+
+        expect([...names].sort()).toEqual(['jobs', 'secret']);
+        await expectSqlWithin(api, query, names);
+
+        // No rollup serves this one, so neither can be built
+        const unserved: any = { timezone: 'UTC', measures: ['jobs.count'], dimensions: ['secret.name'] };
+        await expect(api.getSql(unserved)).rejects.toThrow('To join across data sources');
+        await expect(api.getQueryCubeNames(unserved)).rejects.toThrow('To join across data sources');
+      }));
+    }, 60000);
+
+    test.each(PLANNERS)('works for a query that only a rollup can answer ($planner)', async ({ native }) => {
+      // SQLite can't bin dates, Cube Store can
+      await withPlanner(native, () => withModel(`
+cubes:
+${tableCube('jobs', ['secret'], `    pre_aggregations:
+      - name: main
+        external: true
+        dimensions: [secret.name]
+        measures: [CUBE.count]
+        time_dimension: CUBE.at
+        granularity: day`).replace('    measures:\n', `      - name: at
+        sql: at
+        type: time
+        granularities:
+          - name: fortnight
+            interval: 2 weeks
+            origin: '2026-01-05'
+    measures:
+`)}
+${tableCube('secret', [])}
+`, async (api) => {
+        const query: any = {
+          timezone: 'UTC',
+          measures: ['jobs.count'],
+          dimensions: ['secret.name'],
+          timeDimensions: [{ dimension: 'jobs.at', granularity: 'fortnight' }],
+        };
+
+        expect((await api.getSql(query)).sql[0]).toContain('jobs_main');
+        expect([...await api.getQueryCubeNames(query)].sort()).toEqual(['jobs', 'secret']);
+        // Not without the rollup. Tesseract plans the joins before it renders anything.
+        const unserved = { ...query, measures: ['jobs.total'] };
+        await expect(api.getSql(unserved)).rejects.toThrow('Date bin function');
+        if (native === 'false') {
+          await expect(api.getQueryCubeNames(unserved)).rejects.toThrow('Date bin function');
+        }
+      }, 'sqlite'));
+    }, 60000);
+
+    test.each(PLANNERS)('leaves out the other cubes of a rollup, whatever was planned before ($planner)', async ({ native }) => {
+      await withPlanner(native, () => withModel(`
+cubes:
+${tableCube('jobs', ['secret'], `    pre_aggregations:
+      - name: wide
+        dimensions: [CUBE.name, secret.name]
+        measures: [CUBE.total]`)}
+${tableCube('secret', [])}
+`, async (api) => {
+        const query = (rowLimit: number): any => ({ timezone: 'UTC', measures: ['jobs.total'], dimensions: ['jobs.name'], rowLimit });
+
+        expect(await api.getQueryCubeNames(query(1))).toEqual(['jobs']);
+        await api.getSql(query(2));
+        expect(await api.getQueryCubeNames(query(2))).toEqual(['jobs']);
+      }));
     }, 60000);
 
     test('includes every table of random queries over random cyclic join graphs', async () => {

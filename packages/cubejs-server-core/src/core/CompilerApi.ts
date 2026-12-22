@@ -31,7 +31,7 @@ import type { SchemaFileRepository } from '@cubejs-backend/shared';
 import { NormalizedQuery, MemberExpression } from '@cubejs-backend/api-gateway';
 import { DriverCapabilities } from '@cubejs-backend/base-driver';
 import { DbTypeInternalFn, DialectClassFn, LoggerFn } from './types';
-import { collectQueryCubeNames, haveRollupJoin, matchedRollupJoinCubes, NO_PRE_AGGREGATION } from './queryCubeNames';
+import { collectQueryCubeNames, haveRollupJoin, matchedRollupJoinCubes, NO_PRE_AGGREGATION, recordJoins } from './queryCubeNames';
 import { getSharedCompilerCaches, SHARED_COMPILER_CACHES_MAX } from './SharedCompilerCaches';
 
 type Context = any;
@@ -527,8 +527,11 @@ export class CompilerApi {
     return { sqlGenerator, compilers };
   }
 
-  protected async createSqlGenerator(compilers: Compilers, query: NormalizedQuery): Promise<any> {
-    const plan = this.planQuery(compilers, query);
+  protected async createSqlGenerator(
+    compilers: Compilers,
+    query: NormalizedQuery,
+    plan = this.planQuery(compilers, query)
+  ): Promise<any> {
     const dataSource = plan.dataSource ?? 'default';
     const dbType = await this.getDbType(dataSource);
     const sqlGenerator = await this.createQueryByDataSource(compilers, { ...query, plan }, dataSource, dbType);
@@ -636,14 +639,32 @@ export class CompilerApi {
   public async getQueryCubeNames(query: NormalizedQuery, requestId?: string): Promise<string[]> {
     const compilers = await this.getCompilers({ requestId: requestId ?? query.requestId });
     const getCubeNames = async () => {
-      const withoutRollups = await this.createSqlGenerator(compilers, { ...query, preAggregationId: NO_PRE_AGGREGATION } as NormalizedQuery);
-      const cubeNames = compilers.compiler.withQuery(withoutRollups, () => collectQueryCubeNames(withoutRollups));
+      // Planned with its rollups, as only those allow a query across data sources. Its members are
+      // read from the planner, which doesn't fail on what the dialect can't render.
+      const planner = this.createQuery(compilers, undefined, QueryPlanner, query);
+      const plan = compilers.compiler.withQuery(planner, () => planner.plan());
+      const withoutRollups = await this.createSqlGenerator(compilers, { ...query, preAggregationId: NO_PRE_AGGREGATION } as NormalizedQuery, plan);
+      let joins: ReturnType<typeof recordJoins>;
+
+      try {
+        joins = compilers.compiler.withQuery(withoutRollups, () => recordJoins(withoutRollups));
+      } catch (e) {
+        // A rollup may answer what the database can't, and then only the rollup is read
+        const served = await this.createSqlGenerator(compilers, query, plan);
+        try {
+          joins = compilers.compiler.withQuery(served, () => served.joinGraph.recordJoins(() => served.buildSqlAndParams()));
+        } catch {
+          throw e;
+        }
+      }
+
+      const cubeNames = compilers.compiler.withQuery(planner, () => collectQueryCubeNames(planner, joins));
 
       if (!haveRollupJoin(compilers.cubeEvaluator, cubeNames)) {
         return cubeNames;
       }
 
-      const sqlGenerator = await this.createSqlGenerator(compilers, query);
+      const sqlGenerator = await this.createSqlGenerator(compilers, query, plan);
       const joined = compilers.compiler.withQuery(sqlGenerator, () => matchedRollupJoinCubes(sqlGenerator));
       return [...new Set([...cubeNames, ...joined])];
     };
