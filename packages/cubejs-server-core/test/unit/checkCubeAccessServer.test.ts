@@ -35,6 +35,9 @@ class ShopDriver extends BaseDriver {
     if (!/refresh_key/.test(sql)) {
       this.ran.push(sql);
     }
+    if (/count\(\*\) "orders__count"|sum\("orders__count"\) "orders__count"/.test(sql) && !/ x\b|"c"/.test(sql)) {
+      return [{ orders__count: 1 }];
+    }
     if (/secret_main/.test(sql)) {
       return [{ secret__total: 1 }];
     }
@@ -78,6 +81,7 @@ describe('checkCubeAccess with a server', () => {
   const versionEntry = { content_version: 'c', structure_version: 's', table_name: 't', last_updated_at: 1 };
 
   let driver: ShopDriver;
+  let core: any;
   let gateway: any;
   let server: Server;
   let pgPort: number;
@@ -86,6 +90,9 @@ describe('checkCubeAccess with a server', () => {
   let logged: string;
 
   const models = new Map<string, { content: string, version: string }>();
+  // Compiles that started, and what they wait for
+  let compiles: string[] = [];
+  let gate = Promise.resolve();
   // An app for the port and for each tenant, so that replacing the model of one leaves the others
   const appOf = ({ securityContext }: any): string => securityContext?.tenant || (securityContext?.port ? 'port' : 'main');
   const modelOf = (context: any) => models.get(appOf(context)) || { content: MODEL, version: `first of ${appOf(context)}` };
@@ -101,9 +108,10 @@ describe('checkCubeAccess with a server', () => {
     process.env.CUBEJS_CACHE_AND_QUEUE_DRIVER = 'memory';
     process.env.CUBEJS_DB_TYPE = 'postgres';
     process.env.CUBEJS_PRE_AGGREGATIONS_BUILDER = 'true';
+    process.env.CUBEJS_COMPILER_BACKGROUND_RECOMPILE = 'true';
     driver = new ShopDriver();
     pgPort = await freePort();
-    const core: any = new CubejsServerCore({
+    core = new CubejsServerCore({
       apiSecret: 'secret',
       driverFactory: () => driver,
       contextToAppId: appOf,
@@ -113,6 +121,8 @@ describe('checkCubeAccess with a server', () => {
         dataSchemaFiles: async () => [{ fileName: 'model.yml', content: modelOf(context).content }],
         versionedDataSchemaFiles: async () => {
           const { content, version } = modelOf(context);
+          compiles.push(version);
+          await gate;
           return { files: [{ fileName: 'model.yml', content }], version };
         },
       }),
@@ -144,6 +154,7 @@ describe('checkCubeAccess with a server', () => {
     delete process.env.CUBEJS_CACHE_AND_QUEUE_DRIVER;
     delete process.env.CUBEJS_DB_TYPE;
     delete process.env.CUBEJS_PRE_AGGREGATIONS_BUILDER;
+    delete process.env.CUBEJS_COMPILER_BACKGROUND_RECOMPILE;
   });
 
   beforeEach(() => {
@@ -151,7 +162,18 @@ describe('checkCubeAccess with a server', () => {
     refusedOnPort = [];
     logged = '';
     driver.ran = [];
+    compiles = [];
   });
+
+  /** Until the model of the app that serves this security context is the newest */
+  const settled = async (securityContext: object) => {
+    const api = await core.getCompilerApi({ securityContext });
+    await api.getCompilers();
+    await api.pendingCompilers;
+    await new Promise(resolve => {
+      setImmediate(resolve);
+    });
+  };
 
   const contextOf = (securityContext: object) => ({ requestId: 'request-1', securityContext });
 
@@ -437,8 +459,7 @@ describe('checkCubeAccess with a server', () => {
       try {
         await session.bind(sql);
         models.set('port', { content: MODEL.replace(/t_customers/g, 't_customers_b'), version: `after ${old.version}` });
-        // Without background recompile, the next request waits for the new model
-        await call('sql', { port: true }, { query: { measures: ['orders.count'] } });
+        await settled({ port: true });
         check.mockClear();
         const { error, rows } = await session.execute();
 
@@ -532,6 +553,274 @@ describe('checkCubeAccess with a server', () => {
     } finally {
       await client.end();
     }
+  });
+
+  describe('an option that answers "Continue wait" for an old model', () => {
+    const WAIT = 'Continue wait';
+    const COUNT = { measures: ['orders.count'] };
+    let release: () => void;
+    let changes = 0;
+
+    /** Replaces the model of the app, for which the option has no answer any more, with a compile until `release`. */
+    const change = async (securityContext: object, message = WAIT) => {
+      await settled(securityContext);
+      const old = modelOf({ securityContext }).version;
+      changes += 1;
+      const version = `change ${changes}`;
+      models.set(appOf({ securityContext }), { content: MODEL.replace(/t_customers/g, `t_customers_${changes}`), version });
+      check.mockImplementation(async (cubes, context, options: any) => {
+        if (options.modelVersion === old) {
+          throw Object.assign(new Error(message), { error: WAIT });
+        }
+        return refuseListed(cubes, context, options);
+      });
+      gate = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      compiles = [];
+      return { old, version };
+    };
+
+    const tick = (ms = 100) => new Promise(resolve => {
+      setTimeout(resolve, ms);
+    });
+
+    const versionsAsked = () => [...new Set(askedOf().map(([version]) => version))];
+
+    afterEach(() => {
+      release();
+      gate = Promise.resolve();
+    });
+
+    const http = async (path: string, body: object, securityContext: object) => {
+      const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/cubejs-api/${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: jwt.sign(securityContext, 'secret') },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, text: await response.text() };
+    };
+
+    test.each([
+      ['/v1/load', 'v1/load', { query: COUNT }],
+      ['GraphQL', 'graphql', { query: '{ cube { orders { count } } }' }],
+      ['/v1/cubesql', 'v1/cubesql', { query: 'SELECT MEASURE(count) FROM orders' }],
+      ['/v1/cubesql on no cube', 'v1/cubesql', { query: 'SELECT 1' }],
+      ['/v1/cubesql/params', 'v1/cubesql/params', { query: 'SELECT MEASURE(count) FROM orders' }],
+    ])('%s waits for the new model', async (_, path, body) => {
+      const securityContext = { tenant: 'one' };
+      const { old, version } = await change(securityContext);
+      let answered = false;
+      const answer = http(path, body, securityContext).finally(() => {
+        answered = true;
+      });
+      await tick();
+      expect(answered).toBe(false);
+      expect(versionsAsked()).toEqual([old]);
+      release();
+
+      const { status, text } = await answer;
+      expect(status).toBe(200);
+      expect(text).not.toMatch(/Continue wait|"error"/i);
+      expect(versionsAsked()).toEqual([old, version]);
+      expect(compiles).toEqual([version]);
+    });
+
+    test.each([
+      ['getPreAggregations', {}],
+      ['getPreAggregationsInQueue', {}],
+      ['getPreAggregationPartitions', { query: { preAggregations: [{ id: 'orders.plain' }] } }],
+      ['buildPreAggregations', { query: { preAggregations: [{ id: 'orders.plain' }] } }],
+    ])('%s waits for the new model', async (method, props) => {
+      const { old, version } = await change({ tenant: 'one' });
+      const answer = call(method, { tenant: 'one' }, props);
+      await tick();
+      release();
+
+      const { status, json } = await answer;
+      expect(status).toBeUndefined();
+      expect(json).not.toContain(WAIT);
+      expect(versionsAsked()).toEqual([old, version]);
+    });
+
+    test('jobs over two tenants wait for the one that changes', async () => {
+      await settled({ tenant: 'two' });
+      const { version } = await change({ tenant: 'one' });
+      const body = {
+        action: 'post',
+        selector: { contexts: ['one', 'two'].map(tenant => ({ securityContext: { tenant } })), timezones: ['UTC'], preAggregations: ['orders.plain'] },
+      };
+      const answer = jobs(body, { tenant: 'two' });
+      await tick();
+      release();
+
+      const { status, message } = await answer;
+      expect(status).toBe(200);
+      expect(message).toHaveLength(2);
+      expect(versionsAsked()).toContain(version);
+    });
+
+    test('jobs that are refused for one tenant do not wait for another', async () => {
+      await settled({ tenant: 'two' });
+      const { old } = await change({ tenant: 'one' });
+      const answer = check.getMockImplementation()!;
+      check.mockImplementation(async (cubes, context, options: any) => (
+        options.modelVersion === modelOf({ securityContext: { tenant: 'two' } }).version
+          ? { cubes: ['orders'], ...REFUSAL }
+          : answer(cubes, context, options)
+      ));
+      const selector = {
+        contexts: ['one', 'two'].map(tenant => ({ securityContext: { tenant } })), timezones: ['UTC'], preAggregations: ['orders.plain'],
+      };
+
+      // While the compile is held
+      expect((await jobs({ action: 'post', selector }, { tenant: 'two' })).status).toBe(403);
+      expect(versionsAsked()).toContain(old);
+    });
+
+    test('another tenant does not wait', async () => {
+      await settled({ tenant: 'two' });
+      await change({ tenant: 'one' });
+      const waiting = call('load', { tenant: 'one' }, { query: COUNT });
+      await tick();
+
+      const { json } = await call('load', { tenant: 'two' }, { query: COUNT });
+      expect(json).not.toContain(WAIT);
+      expect(compiles).toHaveLength(1);
+      release();
+      expect((await waiting).json).not.toContain(WAIT);
+    });
+
+    describe('over a websocket', () => {
+      const socket = async (securityContext: object) => {
+        const sent: any[] = [];
+        const subscriptions = core.initSubscriptionServer(async (_: string, message: any) => {
+          sent.push(message);
+        });
+        const send = (message: object) => subscriptions.processMessage('connection', JSON.stringify(message));
+        await send({ authorization: jwt.sign(securityContext, 'secret') });
+        return {
+          subscriptions, send, answers: () => sent.filter(({ messageId, message }) => messageId === '1' && message),
+        };
+      };
+
+      test('a subscription gets its data without asking again', async () => {
+        const securityContext = { tenant: 'one' };
+        const { subscriptions, send, answers } = await socket(securityContext);
+
+        try {
+          const { version } = await change(securityContext);
+          const done = send({ messageId: '1', method: 'subscribe', params: { query: COUNT, queryType: 'multi' } });
+          await tick();
+          expect(answers()).toEqual([]);
+          release();
+          await done;
+
+          expect(answers()).toHaveLength(1);
+          expect(answers()[0]).toMatchObject({ status: 200 });
+          expect(answers()[0].message.isWrapper).toBe(true);
+          expect(versionsAsked()).toContain(version);
+        } finally {
+          await subscriptions.disconnect('connection');
+          subscriptions.close();
+        }
+      });
+
+      test('one that disconnects meanwhile leaves nothing behind', async () => {
+        const securityContext = { tenant: 'one' };
+        const { subscriptions, send } = await socket(securityContext);
+        const set = jest.spyOn(global, 'setTimeout');
+        const clear = jest.spyOn(global, 'clearTimeout');
+
+        try {
+          await change(securityContext);
+          const done = send({ messageId: '1', method: 'subscribe', params: { query: COUNT } });
+          await tick();
+          await subscriptions.disconnect('connection');
+          release();
+          await done;
+
+          const timers = set.mock.results.filter((_, i) => set.mock.calls[i][1] === 20000).map(({ value }) => value);
+          expect(timers).toHaveLength(1);
+          expect(clear).toHaveBeenCalledWith(timers[0]);
+          expect(subscriptions.subscriptionStore.getAllSubscriptions()).toEqual([]);
+          expect(subscriptions.subscribeLoads.size).toBe(0);
+        } finally {
+          set.mockRestore();
+          clear.mockRestore();
+          subscriptions.close();
+        }
+      });
+    });
+
+    describe('on the Postgres port', () => {
+      const READABLE = 'The data model is being updated. Try again in a moment.';
+
+      const connected = async (run: (client: any) => Promise<void>) => {
+        const client = new Client({ host: '127.0.0.1', port: pgPort, user: 'user', password: 'password', database: 'db' });
+        await client.connect();
+
+        try {
+          await run(client);
+        } finally {
+          await client.end();
+        }
+      };
+
+      test.each([
+        ['SELECT 1', 'SELECT 1'],
+        ['a query', 'SELECT MEASURE(count) FROM orders'],
+        ['a pushed-down join', JOIN],
+      ])('%s waits for the new model', async (_, sql) => {
+        await connected(async (client) => {
+          const { old, version } = await change({ port: true }, READABLE);
+          const answer = client.query(sql);
+          await tick();
+          release();
+
+          expect((await answer).rows.length).toBeGreaterThan(0);
+          expect(versionsAsked()).toEqual([old, version]);
+          expect(compiles).toEqual([version]);
+        });
+      });
+
+      test.each([
+        ['SELECT 1', 'SELECT 1', 0],
+        ['a query', 'SELECT MEASURE(count) FROM orders', 0],
+        // The metadata is answered, and the load is not
+        ['the load of a query', 'SELECT MEASURE(count) FROM orders', 1],
+        ['the load of a pushed-down join', JOIN, 1],
+      ])('%s shows the message of the option when there is no newer model', async (_, sql, answered) => {
+        await connected(async (client) => {
+          await settled({ port: true });
+          check.mockImplementation(async (cubes) => {
+            if (answered && cubes.length > 2) {
+              return null;
+            }
+            throw Object.assign(new Error(READABLE), { error: WAIT });
+          });
+          const error = await client.query(sql).then((): undefined => undefined, (e: any) => e);
+
+          expect(error?.message).toContain(READABLE);
+          expect(error.message).not.toContain(WAIT);
+          expect(driver.ran).toEqual([]);
+        });
+      });
+
+      test('a query on a cube that is refused in the new model gives no data', async () => {
+        await connected(async (client) => {
+          const { version } = await change({ port: true });
+          refusedOnPort = ['secret'];
+          const answer = client.query('SELECT MEASURE(total) FROM secret').catch((e: any) => e);
+          await tick();
+          release();
+
+          expect((await answer).message).toMatch(/not found/);
+          expect(versionsAsked()).toContain(version);
+          expect(driver.ran).toEqual([]);
+        });
+      });
+    });
   });
 
   test('no marker is logged', async () => {

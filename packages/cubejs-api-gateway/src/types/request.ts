@@ -82,6 +82,7 @@ type CubeAccessRefusal = { cubes: string[]; code: string; message: string };
  * the refused cubes are only logged.
  * `modelVersion`: of the compiled model `cubes` were collected from, as the repository gave it with
  * the files. Cubes of several models are asked about in one call per version.
+ * Rejecting with "Continue wait" makes the request wait for a newer model that is being compiled.
  */
 type CheckCubeAccessFn =
   (cubes: string[], context: RequestContext, options: { sqlApi: boolean; modelVersion?: string }) => Promise<CubeAccessRefusal | null>;

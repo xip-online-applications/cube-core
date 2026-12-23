@@ -28,7 +28,7 @@ import { LRUCache } from 'lru-cache';
 import { NativeInstance } from '@cubejs-backend/native';
 import { disposedProxy, getEnv, memoizeByObject } from '@cubejs-backend/shared';
 import type { SchemaFileRepository } from '@cubejs-backend/shared';
-import { CheckCubeAccessFn, NormalizedQuery, MemberExpression, refusedCubeNames } from '@cubejs-backend/api-gateway';
+import { CheckCubeAccessFn, NormalizedQuery, MemberExpression, checkOnNewestModel, refusedCubeNames } from '@cubejs-backend/api-gateway';
 import { DriverCapabilities } from '@cubejs-backend/base-driver';
 import { DbTypeInternalFn, DialectClassFn, LoggerFn } from './types';
 import { CubeAccessIndex, cubesNamedIn, MetaAccessFilter, preAggregationCubeNames } from './cubeAccess';
@@ -82,6 +82,9 @@ export interface CompilerApiOptions {
   fastReload?: boolean;
   allowNodeRequire?: boolean;
 }
+
+/** How long a request waits for a newer model that `checkCubeAccess` has an answer for. */
+const NEWER_MODEL_WAIT_MS = 20 * 1000;
 
 export interface GetSqlOptions {
   includeDebugInfo?: boolean;
@@ -365,10 +368,41 @@ export class CompilerApi {
    * This api on the model it serves now, for steps that have to agree on one: another model may
    * take its place between two of them. With the version of that model's files.
    */
-  public async pinModel(options: { requestId?: string } = {}): Promise<{ compilerApi: CompilerApi, modelVersion?: string }> {
+  public async pinModel(options: { requestId?: string } = {}): Promise<{
+    compilerApi: CompilerApi,
+    modelVersion?: string,
+    waitForNewerModel: () => Promise<boolean>,
+  }> {
     const compilers = await this.getCompilers(options);
     const compilerApi: CompilerApi = Object.create(this, { getCompilers: { value: async () => compilers } });
-    return { compilerApi, modelVersion: this.modelVersions.get(compilers) };
+    return {
+      compilerApi,
+      modelVersion: this.modelVersions.get(compilers),
+      waitForNewerModel: () => this.waitForNewerModel(compilers),
+    };
+  }
+
+  /**
+   * Waits until a newer model than `compilers` serves, if one is being compiled. False when there
+   * is none, it doesn't compile or takes too long.
+   */
+  protected async waitForNewerModel(compilers: Compilers): Promise<boolean> {
+    const newerModel = async () => {
+      // Also starts the compile when the version changed since `compilers` was taken
+      if (await this.getCompilers() === compilers) {
+        await this.pendingCompilers;
+      }
+    };
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, NEWER_MODEL_WAIT_MS);
+    });
+
+    // A failed compile is logged where it runs
+    await Promise.race([newerModel().catch((): void => undefined), timeout]);
+    clearTimeout(timer);
+
+    return this.compilersReady && await this.compilers !== compilers;
   }
 
   /**
@@ -798,6 +832,20 @@ export class CompilerApi {
         modelVersion: this.modelVersions.get(compilers),
       }),
       cubeNames
+    );
+  }
+
+  /** The model to answer with, and what the caller may see of it. */
+  protected async compilersWithAccess(
+    context: Context,
+    options?: { requestId?: string }
+  ): Promise<{ compilers: Compilers, access: Awaited<ReturnType<CompilerApi['metaAccess']>> }> {
+    return checkOnNewestModel(
+      async () => {
+        const compilers = await this.getCompilers(options);
+        return [{ compilers, waitForNewerModel: () => this.waitForNewerModel(compilers) }];
+      },
+      async ([{ compilers }]) => ({ compilers, access: await this.metaAccess(compilers, context) })
     );
   }
 
@@ -1820,7 +1868,9 @@ export class CompilerApi {
     } = {}
   ): Promise<any> {
     const { includeCompilerId, includeViewGroups, skipVisibilityPatch, skipAccessCheck, ...restOptions } = options;
-    const compilers = await this.getCompilers(restOptions);
+    const { compilers, access } = skipVisibilityPatch || skipAccessCheck
+      ? { compilers: await this.getCompilers(restOptions), access: null }
+      : await this.compilersWithAccess(requestContext, restOptions);
     const { cubes } = compilers.metaTransformer;
 
     if (skipVisibilityPatch) {
@@ -1834,7 +1884,6 @@ export class CompilerApi {
       return cubes;
     }
 
-    const access = skipAccessCheck ? null : await this.metaAccess(compilers, requestContext);
     const { visibilityMaskHash, cubes: patchedCubes } = await this.patchVisibilityByAccessPolicy(
       compilers,
       requestContext,
@@ -1865,8 +1914,7 @@ export class CompilerApi {
     requestContext: Context,
     options?: { requestId?: string }
   ): Promise<{ metaConfig: any; cubeDefinitions: Record<string, CubeDefinition> }> {
-    const compilers = await this.getCompilers(options);
-    const access = await this.metaAccess(compilers, requestContext);
+    const { compilers, access } = await this.compilersWithAccess(requestContext, options);
     const { cubes: patchedCubes } = await this.patchVisibilityByAccessPolicy(
       compilers,
       requestContext,

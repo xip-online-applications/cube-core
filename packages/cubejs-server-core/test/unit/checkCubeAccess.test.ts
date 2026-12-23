@@ -3,6 +3,7 @@ import type { AddressInfo } from 'net';
 import { ApiGateway, UserError } from '@cubejs-backend/api-gateway';
 import type { CheckCubeAccessFn } from '@cubejs-backend/api-gateway';
 import { Writable } from 'stream';
+import { markCubes } from '@cubejs-backend/api-gateway/dist/src/cube-access';
 import { CompilerApi } from '../../src/core/CompilerApi';
 import { REFUSAL, SHOP } from './cubeAccessShop';
 
@@ -479,86 +480,87 @@ cubes:
     }
   });
 
-  describe('the version of the model', () => {
-    const B = SHOP.replace(/t_orders/g, 't_orders_b');
-    const BROKEN = SHOP.replace('relationship: many_to_one', 'relationship: nope');
-    const QUERY = { measures: ['orders.count'] };
+  const B = SHOP.replace(/t_orders/g, 't_orders_b');
+  const BROKEN = SHOP.replace('relationship: many_to_one', 'relationship: nope');
+  const QUERY = { measures: ['orders.count'] };
 
-    type Files = { content: string, version?: string };
+  type Files = { content: string, version?: string };
 
-    /** A model whose files can be replaced; `hold` keeps the next compile waiting for `release`. */
-    const createVersioned = async (first: Files, options: object = {}) => {
-      let files = first;
-      let schemaVersion = 1;
-      let release = () => {}; // eslint-disable-line @typescript-eslint/no-empty-function
-      let gate = Promise.resolve();
-      const versions: (string | undefined)[] = [];
-      const check = jest.fn(async (cubes: string[], context: any, { modelVersion }: any) => {
-        versions.push(modelVersion);
-        return refuseListed(cubes, context);
-      });
-      const filesOf = ({ content }: Files) => [{ fileName: 'model.yml', content }];
-      const repository = {
-        localPath: () => '/mock/path',
-        dataSchemaFiles: async () => filesOf(files),
-        versionedDataSchemaFiles: async () => {
-          const { version } = files;
-          const result = { files: filesOf(files), version };
-          await gate;
-          return result;
-        },
-      };
-      const compiled = jest.fn();
-      const api = new CompilerApi(repository, async () => 'postgres', {
-        logger: (message: string) => compiled(message),
-        sqlCache: true,
-        allowUngroupedWithoutPrimaryKey: true,
-        backgroundRecompile: true,
-        schemaVersion: () => `${schemaVersion}`,
-        checkCubeAccess: check,
-        ...options,
-      } as any);
-      await api.getCompilers();
-
-      return {
-        api,
-        check,
-        gateway: createGateway(api, { checkCubeAccess: check }),
-        hold: () => {
-          gate = new Promise<void>(resolve => {
-            release = resolve;
-          });
-        },
-        release: () => release(),
-        replace: (next: Files) => {
-          files = next;
-          schemaVersion += 1;
-        },
-        /** Until the compile that a request started is over */
-        settled: async () => {
-          await api.getCompilers();
-          await (api as any).pendingCompilers?.catch((): undefined => undefined);
-          await new Promise(resolve => {
-            setImmediate(resolve);
-          });
-        },
-        asked: () => versions.splice(0),
-      };
+  /** A model whose files can be replaced; `hold` keeps the next compile waiting for `release`. */
+  const createVersioned = async (first: Files, options: object = {}) => {
+    let files = first;
+    let schemaVersion = 1;
+    let release = () => {}; // eslint-disable-line @typescript-eslint/no-empty-function
+    let gate = Promise.resolve();
+    const versions: (string | undefined)[] = [];
+    const check = jest.fn(async (cubes: string[], context: any, { modelVersion }: any) => {
+      versions.push(modelVersion);
+      return refuseListed(cubes, context);
+    });
+    const filesOf = ({ content }: Files) => [{ fileName: 'model.yml', content }];
+    const repository = {
+      localPath: () => '/mock/path',
+      dataSchemaFiles: async () => filesOf(files),
+      versionedDataSchemaFiles: async () => {
+        const { version } = files;
+        const result = { files: filesOf(files), version };
+        await gate;
+        return result;
+      },
     };
+    const compiled = jest.fn();
+    const api = new CompilerApi(repository, async () => 'postgres', {
+      logger: (message: string) => compiled(message),
+      sqlCache: true,
+      allowUngroupedWithoutPrimaryKey: true,
+      backgroundRecompile: true,
+      schemaVersion: () => `${schemaVersion}`,
+      checkCubeAccess: check,
+      ...options,
+    } as any);
+    await api.getCompilers();
 
-    const requests: [string, string, object][] = [
-      ['load', 'load', { query: QUERY }],
-      ['sql', 'sql', { query: QUERY }],
-      ['dry-run', 'dryRun', { query: QUERY }],
-      ['a pre-aggregation match', 'preAggregationMatch', { queries: [QUERY] }],
-      ['a load of the SQL API', 'sqlApiLoad', { query: QUERY, apiType: 'sql' }],
-      ['subscribe', 'subscribe', {
-        query: QUERY, apiType: 'ws', subscribe: async (): Promise<void> => undefined, subscriptionState: async (): Promise<null> => null,
-      }],
-      ['meta', 'meta', {}],
-      ['extended meta', 'metaExtended', {}],
-    ];
+    return {
+      api,
+      check,
+      gateway: createGateway(api, { checkCubeAccess: check }),
+      hold: () => {
+        gate = new Promise<void>(resolve => {
+          release = resolve;
+        });
+      },
+      release: () => release(),
+      replace: (next: Files) => {
+        files = next;
+        schemaVersion += 1;
+      },
+      /** Until the compile that a request started is over */
+      settled: async () => {
+        await api.getCompilers();
+        await (api as any).pendingCompilers?.catch((): undefined => undefined);
+        await new Promise(resolve => {
+          setImmediate(resolve);
+        });
+      },
+      asked: () => versions.splice(0),
+      modelFiles: () => ({ files: filesOf(files), version: files.version }),
+    };
+  };
 
+  const requests: [string, string, object][] = [
+    ['load', 'load', { query: QUERY }],
+    ['sql', 'sql', { query: QUERY }],
+    ['dry-run', 'dryRun', { query: QUERY }],
+    ['a pre-aggregation match', 'preAggregationMatch', { queries: [QUERY] }],
+    ['a load of the SQL API', 'sqlApiLoad', { query: QUERY, apiType: 'sql' }],
+    ['subscribe', 'subscribe', {
+      query: QUERY, apiType: 'ws', subscribe: async (): Promise<void> => undefined, subscriptionState: async (): Promise<null> => null,
+    }],
+    ['meta', 'meta', {}],
+    ['extended meta', 'metaExtended', {}],
+  ];
+
+  describe('the version of the model', () => {
     test.each(requests)('%s names the model that answers while a new one compiles', async (_, method, props) => {
       const model = await createVersioned({ content: SHOP, version: 'A' });
 
@@ -690,6 +692,292 @@ cubes:
         expect(json).toContain('could not be run');
         expect(json).not.toContain('secret');
       } finally {
+        model.api.dispose();
+      }
+    });
+  });
+
+  describe('an option that answers "Continue wait" for an old model', () => {
+    const WAIT = 'Continue wait';
+    const all = [
+      ...requests,
+      ['the compiler id', 'meta', { onlyCompilerId: true }] as [string, string, object],
+    ];
+
+    /** `tooOld` are the versions that the option has no answer for. */
+    const createWaiting = async (tooOld: string[] = ['A'], options: object = {}) => {
+      const model = await createVersioned({ content: SHOP, version: 'A' }, options);
+      const answer = model.check.getMockImplementation()!;
+      model.check.mockImplementation(async (cubes, context, props) => {
+        const refusal = await answer(cubes, context, props);
+        if (tooOld.includes(props.modelVersion)) {
+          throw Object.assign(new Error(WAIT), { error: WAIT });
+        }
+        return refusal;
+      });
+      const compiles = jest.spyOn((model.api as any).repository, 'versionedDataSchemaFiles');
+      return { ...model, compiles };
+    };
+
+    const tick = (ms = 50) => new Promise(resolve => {
+      setTimeout(resolve, ms);
+    });
+
+    test.each(all)('%s waits for the new model, and is answered by it', async (_, method, props) => {
+      const model = await createWaiting();
+
+      try {
+        model.hold();
+        model.replace({ content: B, version: 'B' });
+        const answer = call(model.gateway, method, {}, props);
+        await tick();
+        expect(model.asked()).toEqual(['A']);
+        expect(executeQuery).not.toHaveBeenCalled();
+
+        model.release();
+        const { status, json } = await answer;
+        expect(status).toBeUndefined();
+        expect(json).not.toContain(WAIT);
+        expect(model.asked()).toEqual(['B']);
+        expect(model.compiles).toHaveBeenCalledTimes(1);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('the cubes and the SQL are of the new model', async () => {
+      const model = await createWaiting();
+      const query = { measures: ['orders.count'], dimensions: ['orders.customer_name'] };
+
+      try {
+        model.replace({ content: B.replace('sql: "{customers.name}"', 'sql: "{secret.name}"'), version: 'B' });
+        await call(model.gateway, 'load', {}, { query });
+
+        expect(model.check.mock.calls.map(([cubes]) => [...cubes].sort())).toEqual([['customers', 'orders'], ['orders', 'secret']]);
+        expect(executeQuery.mock.calls[0][0].query).toContain('secret__name');
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test.each([['load', 403], ['sql', 403], ['meta', undefined]])('%s of who is refused in the new model gives no data', async (method, expected) => {
+      const model = await createWaiting();
+
+      try {
+        model.replace({ content: B, version: 'B' });
+        const { status, json } = await call(model.gateway, method, LIMITED, { query: { measures: ['secret.total'] } });
+
+        expect(status).toBe(expected);
+        expect(json).not.toMatch(NAMES_SECRET);
+        expect(executeQuery).not.toHaveBeenCalled();
+        expect(model.asked()).toEqual(['A', 'B']);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('a refusal does not wait, also next to a version that would', async () => {
+      const model = await createWaiting();
+      const marked = markCubes('SELECT 1', [{ cubes: ['orders'], modelVersion: 'A' }]);
+
+      try {
+        model.replace({ content: B, version: 'B' });
+        await model.settled();
+        const { status } = await call(model.gateway, 'sqlApiLoad', LIMITED, {
+          query: { measures: ['secret.total'] }, sqlQuery: [marked, []], apiType: 'sql',
+        });
+
+        expect(status).toBe(403);
+        expect(model.asked().sort()).toEqual(['A', 'B']);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('SQL that was planned with the old model keeps its version, so the answer stays', async () => {
+      const model = await createWaiting();
+      const marked = markCubes('SELECT 1', [{ cubes: ['orders'], modelVersion: 'A' }]);
+
+      try {
+        model.replace({ content: B, version: 'B' });
+        const { message } = await call(model.gateway, 'sqlApiLoad', {}, { query: QUERY, sqlQuery: [marked, []], apiType: 'sql' });
+
+        expect(message).toMatchObject({ error: WAIT });
+        // The second time both, and then there is nothing newer to wait for
+        expect(model.asked().sort()).toEqual(['A', 'A', 'B']);
+        expect(executeQuery).not.toHaveBeenCalled();
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('without a newer model the answer comes at once', async () => {
+      const model = await createWaiting();
+
+      try {
+        for (const method of ['load', 'meta']) {
+          expect((await call(model.gateway, method, {}, { query: QUERY })).message).toMatchObject({ error: WAIT });
+        }
+        expect(model.asked()).toEqual(['A', 'A']);
+        expect(model.compiles).not.toHaveBeenCalled();
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('a new model that landed during the check is used without waiting', async () => {
+      const model = await createWaiting();
+
+      try {
+        model.check.mockImplementationOnce(async () => {
+          model.replace({ content: B, version: 'B' });
+          await model.settled();
+          throw Object.assign(new Error(WAIT), { error: WAIT });
+        });
+        const { json } = await call(model.gateway, 'load', {}, { query: QUERY });
+
+        expect(json).not.toContain(WAIT);
+        expect(model.asked()).toEqual(['B']);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('a new model that does not compile leaves the answer as it is', async () => {
+      const model = await createWaiting();
+
+      try {
+        for (const method of ['load', 'meta']) {
+          model.replace({ content: BROKEN, version: 'B' });
+          expect((await call(model.gateway, method, {}, { query: QUERY })).message).toMatchObject({ error: WAIT });
+          expect(model.asked()).toEqual(['A']);
+        }
+        expect(model.compiles).toHaveBeenCalledTimes(2);
+        expect(executeQuery).not.toHaveBeenCalled();
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('waits 20 seconds at most, and leaves no timer behind', async () => {
+      const model = await createWaiting();
+      const originalSetTimeout = global.setTimeout;
+      const waits: number[] = [];
+      const timers: NodeJS.Timeout[] = [];
+      const setTimeoutSpy = jest.spyOn(global, 'setTimeout').mockImplementation(((run: () => void, ms: number) => {
+        if (ms !== 20000) {
+          return originalSetTimeout(run, ms);
+        }
+        waits.push(ms);
+        const timer = originalSetTimeout(run, 100);
+        timers.push(timer);
+        return timer;
+      }) as any);
+      const clearTimeoutSpy = jest.spyOn(global, 'clearTimeout');
+
+      try {
+        model.hold();
+        model.replace({ content: B, version: 'B' });
+
+        for (const method of ['load', 'meta']) {
+          expect((await call(model.gateway, method, {}, { query: QUERY })).message).toMatchObject({ error: WAIT });
+        }
+        expect(model.asked()).toEqual(['A', 'A']);
+        expect(waits).toEqual([20000, 20000]);
+
+        // One that doesn't run out is cleared
+        const answer = call(model.gateway, 'load', {}, { query: QUERY });
+        await tick(20);
+        model.release();
+        await answer;
+        expect(timers).toHaveLength(3);
+        timers.forEach(timer => expect(clearTimeoutSpy).toHaveBeenCalledWith(timer));
+      } finally {
+        setTimeoutSpy.mockRestore();
+        clearTimeoutSpy.mockRestore();
+        model.release();
+        model.api.dispose();
+      }
+    });
+
+    test.each(['load', 'meta'])('%s gets past two changes shortly after each other, not three', async (method) => {
+      for (const [changes, expected] of [[2, ['A', 'B', 'C']], [3, ['A', 'B', 'C']]] as const) {
+        const versions = ['B', 'C', 'D'].slice(0, changes);
+        const model = await createWaiting(['A', 'B', 'C'].slice(0, changes));
+
+        try {
+          // Each change comes while the one before it is compiled
+          const next = () => {
+            const version = versions.shift();
+            if (version) {
+              model.replace({ content: B, version });
+            }
+          };
+          model.compiles.mockImplementation(async () => {
+            const { modelFiles } = model;
+            const files = modelFiles();
+            next();
+            return files;
+          });
+          next();
+          const { message } = await call(model.gateway, method, {}, { query: QUERY });
+
+          expect(model.asked()).toEqual(expected);
+          expect(message.error).toBe(changes === 3 ? WAIT : undefined);
+        } finally {
+          await model.settled();
+          model.api.dispose();
+        }
+      }
+    });
+
+    test('ten requests wait for one compile', async () => {
+      const model = await createWaiting();
+
+      try {
+        model.hold();
+        model.replace({ content: B, version: 'B' });
+        const answers = Array.from({ length: 10 }, (_, i) => call(model.gateway, i % 2 ? 'meta' : 'load', {}, { query: QUERY }));
+        await tick();
+        model.release();
+
+        expect((await Promise.all(answers)).filter(({ json }) => json.includes(WAIT))).toEqual([]);
+        expect(model.compiles).toHaveBeenCalledTimes(1);
+        expect(model.asked().sort()).toEqual([...Array(10).fill('A'), ...Array(10).fill('B')]);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('waits for the new model without backgroundRecompile as well', async () => {
+      const model = await createWaiting(['A'], { backgroundRecompile: false });
+
+      try {
+        model.check.mockImplementationOnce(async () => {
+          model.replace({ content: B, version: 'B' });
+          throw Object.assign(new Error(WAIT), { error: WAIT });
+        });
+        expect((await call(model.gateway, 'load', {}, { query: QUERY })).json).not.toContain(WAIT);
+        expect(model.asked()).toEqual(['B']);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('other errors do not wait', async () => {
+      const model = await createWaiting([]);
+
+      try {
+        model.hold();
+        model.replace({ content: B, version: 'B' });
+        model.check.mockImplementation(async () => {
+          throw new Error('rules down');
+        });
+        expect((await call(model.gateway, 'load', {}, { query: QUERY })).status).toBe(500);
+        expect((await call(model.gateway, 'meta', {})).status).toBe(500);
+        expect(model.check).toHaveBeenCalledTimes(2);
+      } finally {
+        model.release();
         model.api.dispose();
       }
     });

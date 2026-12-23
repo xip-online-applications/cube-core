@@ -73,6 +73,34 @@ export function withoutCubeMarkers(chunk: Buffer): Buffer {
   return chunk.includes(TOKEN) ? Buffer.from(chunk.toString().replace(MARKER, '')) : chunk;
 }
 
+const NEWER_MODEL_ROUNDS = 2;
+
+/** Whether an error is the "Continue wait" that the `checkCubeAccess` option may reject with. */
+const isContinueWait = (e: any) => [e?.error, e?.message].includes('Continue wait');
+
+/**
+ * Runs `check` on the models that `pin` gives, and again on newer ones when the option has no answer
+ * for these yet. All of `check` runs again, as the option must judge the model that will answer.
+ */
+export async function checkOnNewestModel<M extends { waitForNewerModel: () => Promise<boolean> }, T>(
+  pin: () => Promise<M[]>,
+  check: (models: M[]) => Promise<T>
+): Promise<T> {
+  for (let round = 0; ; round += 1) {
+    const models = await pin();
+
+    try {
+      return await check(models);
+    } catch (e) {
+      const isNewer = round < NEWER_MODEL_ROUNDS && isContinueWait(e) &&
+        (await Promise.all(models.map(model => model.waitForNewerModel()))).includes(true);
+      if (!isNewer) {
+        throw e;
+      }
+    }
+  }
+}
+
 /**
  * The names in a refusal that are among `cubeNames`, sorted. Throws when there are none: what is
  * refused can't be left out without knowing it, and must not be shown instead.
