@@ -41,6 +41,7 @@ async function setup(options: Partial<ApiGatewayOptions> = {}) {
     getQueryCubeNames,
     getGraphQLSchema: (): null => null,
     setGraphQLSchema: jest.fn(),
+    pinModel: async () => ({ compilerApi, modelVersion: 'B' }),
   };
   const getSql = jest.spyOn(compilerApi, 'getSql');
   const applyRowLevelSecurity = jest.spyOn(compilerApi, 'applyRowLevelSecurity');
@@ -173,7 +174,7 @@ describe('checkCubeAccess', () => {
     }).expect(200);
 
     expect(checkCubeAccess).toHaveBeenCalledTimes(1);
-    expect(checkCubeAccess).toHaveBeenCalledWith(['Foo', 'secret'], expect.objectContaining({ securityContext: expect.anything() }), { sqlApi: false });
+    expect(checkCubeAccess).toHaveBeenCalledWith(['Foo', 'secret'], expect.objectContaining({ securityContext: expect.anything() }), { sqlApi: false, modelVersion: 'B' });
   });
 
   test('collects the cubes with the security context, which the data model may read', async () => {
@@ -337,7 +338,7 @@ describe('checkCubeAccess', () => {
 
     test.each([
       ['without the option', {}, {}, wideRollup.sql[0]],
-      ['for the SQL API, which plans with it', { checkCubeAccess: refuseSecret }, { sqlApi: true }, markCubes(wideRollup.sql[0] as string, ['Foo'])],
+      ['for the SQL API, which plans with it', { checkCubeAccess: refuseSecret }, { sqlApi: true }, markCubes(wideRollup.sql[0] as string, [{ cubes: ['Foo'], modelVersion: 'B' }])],
     ])('/v1/sql is whole %s', async (_, options, extraContext, sql) => {
       const { apiGateway } = await withWideRollup(options);
 
@@ -471,8 +472,8 @@ describe('checkCubeAccess', () => {
     test.each([
       ['plain', { query: SECRET_QUERY }],
       ['streaming', { query: SECRET_QUERY, streaming: true }],
-      ['pushed down', { query: SECRET_QUERY, sqlQuery: [markCubes('SELECT 1', ['Foo']), []] }],
-      ['pushed down and streaming', { query: SECRET_QUERY, sqlQuery: [markCubes('SELECT 1', ['Foo']), []], streaming: true }],
+      ['pushed down', { query: SECRET_QUERY, sqlQuery: [markCubes('SELECT 1', [{ cubes: ['Foo'] }]), []] }],
+      ['pushed down and streaming', { query: SECRET_QUERY, sqlQuery: [markCubes('SELECT 1', [{ cubes: ['Foo'] }]), []], streaming: true }],
     ])('refuses a %s load', async (_, props) => {
       const { apiGateway, expectNothingRan } = await setup({ checkCubeAccess: refuseSecret });
 
@@ -497,10 +498,10 @@ describe('checkCubeAccess', () => {
       };
 
       test.each([
-        ['its SQL', { sqlQuery: [`SELECT * FROM (${markCubes('SELECT 1', ['Foo'])}) UNION (${markCubes('SELECT 2', ['secret'])})`, []] }],
+        ['its SQL', { sqlQuery: [`SELECT * FROM (${markCubes('SELECT 1', [{ cubes: ['Foo'] }])}) UNION (${markCubes('SELECT 2', [{ cubes: ['secret'] }])})`, []] }],
         ['the SQL in its query', {
-          query: { ...OPEN_QUERY, subqueryJoins: [{ sql: markCubes('SELECT 2', ['secret']), on: '1 = 1', joinType: 'INNER', alias: 's' }] },
-          sqlQuery: [markCubes('SELECT 1', ['Foo']), []],
+          query: { ...OPEN_QUERY, subqueryJoins: [{ sql: markCubes('SELECT 2', [{ cubes: ['secret'] }]), on: '1 = 1', joinType: 'INNER', alias: 's' }] },
+          sqlQuery: [markCubes('SELECT 1', [{ cubes: ['Foo'] }]), []],
         }],
       ])('is refused for a cube of %s', async (_, props) => {
         for (const streaming of [false, true]) {
@@ -515,6 +516,8 @@ describe('checkCubeAccess', () => {
       test.each([
         ['no marker', 'SELECT 1'],
         ['a comment like a marker', `/*${'0'.repeat(32)}:5b5d*/SELECT 1`],
+        ['a marker that was changed', markCubes('SELECT 1', [{ cubes: ['Foo'] }]).replace(/.(?=\*\/)/, digit => (digit === '0' ? '1' : '0'))],
+        ['a marker that was made up', markCubes('SELECT 1', []).replace(/:[0-9a-f]*/, ':5b5d')],
       ])('is refused with %s', async (_, sql) => {
         const { status, expectNothingRan } = await load({ sqlQuery: [sql, []] }, async () => null);
 
@@ -525,19 +528,63 @@ describe('checkCubeAccess', () => {
       test('runs without its markers, and with every other comment', async () => {
         const sql = `/*${'0'.repeat(32)}:5b5d*/SELECT '/*x:5b5d*/'`;
 
-        const { executeQuery, status } = await load({ sqlQuery: [markCubes(sql, ['Foo']), []] });
+        const { executeQuery, status } = await load({ sqlQuery: [markCubes(sql, [{ cubes: ['Foo'] }]), []] });
         expect(status).toBeUndefined();
         expect(executeQuery.mock.calls[0][0]).toMatchObject({ query: sql });
 
-        const { streamQuery } = await load({ sqlQuery: [markCubes(sql, ['Foo']), []], streaming: true });
+        const { streamQuery } = await load({ sqlQuery: [markCubes(sql, [{ cubes: ['Foo'] }]), []], streaming: true });
         expect((streamQuery.mock.calls as any)[0][0]).toMatchObject({ query: sql });
       });
 
       test('a cube name can not end its marker', () => {
         const names = ['a*/b', "'; --", '$1$', 'é'];
 
-        expect(markCubes('SELECT 1', names)).toMatch(/^\/\*[0-9a-f]{32}:[0-9a-f]*\*\/SELECT 1$/);
-        expect(readCubeMarkers(markCubes('SELECT 1', names))).toEqual({ text: 'SELECT 1', cubes: names });
+        const models = [{ cubes: names, modelVersion: '*/' }, { cubes: names, modelVersion: '' }, { cubes: names }];
+
+        expect(markCubes('SELECT 1', models)).toMatch(/^\/\*[0-9a-f]{32}:[0-9a-f]*\*\/SELECT 1$/);
+        expect(readCubeMarkers(markCubes('SELECT 1', models))).toEqual({ text: 'SELECT 1', models });
+      });
+
+      test('is asked about once per version of the model its parts were planned with', async () => {
+        const checkCubeAccess = jest.fn(async (): Promise<null> => null);
+        const old = markCubes('SELECT 1', [{ cubes: ['Foo', 'orders'], modelVersion: 'A' }]);
+        const nested = markCubes('SELECT 2', [{ cubes: ['secret'], modelVersion: 'A' }, { cubes: ['orders'], modelVersion: 'B' }]);
+
+        const { status } = await load({ sqlQuery: [`${old} JOIN ${nested}`, []] }, checkCubeAccess);
+
+        expect(status).toBeUndefined();
+        expect(checkCubeAccess.mock.calls).toEqual([
+          [['Foo', 'orders'], sqlApiContext, { sqlApi: true, modelVersion: 'B' }],
+          [['Foo', 'orders', 'secret'], sqlApiContext, { sqlApi: true, modelVersion: 'A' }],
+        ]);
+      });
+
+      test('is refused when the option refuses it for one of the versions', async () => {
+        const checkCubeAccess: CheckCubeAccessFn = async (cubes, _, { modelVersion }) => (
+          modelVersion === 'A' ? { cubes, code: REFUSAL.code, message: REFUSAL.error } : null
+        );
+
+        const { status, message, expectNothingRan } = await load(
+          { sqlQuery: [markCubes('SELECT 1', [{ cubes: ['Foo'], modelVersion: 'A' }]), []] }, checkCubeAccess
+        );
+
+        expect(status).toBe(403);
+        expect(message).toMatchObject(REFUSAL);
+        expectNothingRan();
+      });
+
+      test('keeps the versions of the parts it is planned with', async () => {
+        const all = await setup({ checkCubeAccess: async () => null });
+        const query = {
+          ...OPEN_QUERY,
+          subqueryJoins: [{ sql: markCubes('SELECT 2', [{ cubes: ['secret'], modelVersion: 'A' }]), on: '1 = 1', joinType: 'INNER', alias: 's' }],
+        };
+
+        const { message } = await respond(res => all.apiGateway.sql({ query, memberExpressions: true, context: sqlApiContext, res } as any));
+
+        expect(readCubeMarkers(message.sql.sql[0]).models).toEqual([
+          { cubes: ['Foo'], modelVersion: 'B' }, { cubes: ['secret'], modelVersion: 'A' },
+        ]);
       });
     });
 
@@ -578,7 +625,7 @@ describe('checkCubeAccess', () => {
       await apiGateway.stream(sqlContext, OPEN_QUERY);
 
       expect(checkCubeAccess).toHaveBeenCalledTimes(3);
-      checkCubeAccess.mock.calls.forEach(call => expect(call).toEqual([['Foo'], sqlContext, { sqlApi: true }]));
+      checkCubeAccess.mock.calls.forEach(call => expect(call).toEqual([['Foo'], sqlContext, { sqlApi: true, modelVersion: 'B' }]));
     });
 
     describe('calls that only plan SQL', () => {
@@ -622,7 +669,7 @@ describe('checkCubeAccess', () => {
 
         await answerOf('SELECT * FROM secret', async () => FAILED, checkCubeAccess);
 
-        checkCubeAccess.mock.calls.forEach(([cubes, , options]) => expect([cubes, options]).toEqual([['secret'], { sqlApi: true }]));
+        checkCubeAccess.mock.calls.forEach(([cubes, , options]) => expect([cubes, options]).toEqual([['secret'], { sqlApi: true, modelVersion: 'B' }]));
         expect(checkCubeAccess).toHaveBeenCalledTimes(5);
       });
 

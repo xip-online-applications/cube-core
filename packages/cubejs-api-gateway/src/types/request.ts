@@ -80,9 +80,11 @@ type CubeAccessRefusal = { cubes: string[]; code: string; message: string };
  * for metadata every cube and view of the model: the refused ones are left out of it.
  * `sqlApi`: the Postgres connection or /v1/cubesql. The client gets `message` and `code`,
  * the refused cubes are only logged.
+ * `modelVersion`: of the compiled model `cubes` were collected from, as the repository gave it with
+ * the files. Cubes of several models are asked about in one call per version.
  */
 type CheckCubeAccessFn =
-  (cubes: string[], context: RequestContext, options: { sqlApi: boolean }) => Promise<CubeAccessRefusal | null>;
+  (cubes: string[], context: RequestContext, options: { sqlApi: boolean; modelVersion?: string }) => Promise<CubeAccessRefusal | null>;
 
 /**
  * Function that should provides a logic for extracting security

@@ -206,6 +206,9 @@ export class CompilerApi {
    */
   private readonly queryFactories = new WeakMap<Compilers, QueryFactory>();
 
+  /** The version the repository gave with the files of each compiled model. */
+  private readonly modelVersions = new WeakMap<Compilers, string | undefined>();
+
   protected memberCount: number = 0;
 
   public constructor(repository: SchemaFileRepository, dbType: DbTypeInternalFn, options: CompilerApiOptions) {
@@ -359,6 +362,16 @@ export class CompilerApi {
   }
 
   /**
+   * This api on the model it serves now, for steps that have to agree on one: another model may
+   * take its place between two of them. With the version of that model's files.
+   */
+  public async pinModel(options: { requestId?: string } = {}): Promise<{ compilerApi: CompilerApi, modelVersion?: string }> {
+    const compilers = await this.getCompilers(options);
+    const compilerApi: CompilerApi = Object.create(this, { getCompilers: { value: async () => compilers } });
+    return { compilerApi, modelVersion: this.modelVersions.get(compilers) };
+  }
+
+  /**
    * Compiles `compilerVersion` next to the served model and swaps it in once it succeeds.
    * Requests keep the served model meanwhile, and keep it if the compile fails: a broken
    * version never replaces a working one. One compile runs at a time; a version that
@@ -468,7 +481,13 @@ export class CompilerApi {
         requestId
       });
 
-      const compilers = await compile(this.repository, {
+      const versioned = this.options.checkCubeAccess && await this.repository.versionedDataSchemaFiles?.();
+      const repository = versioned ? {
+        localPath: () => this.repository.localPath(),
+        dataSchemaFiles: async () => versioned.files,
+      } : this.repository;
+
+      const compilers = await compile(repository, {
         allowNodeRequire: this.allowNodeRequire,
         compileContext: this.compileContext,
         allowJsDuplicatePropsInSchema: this.allowJsDuplicatePropsInSchema,
@@ -480,6 +499,7 @@ export class CompilerApi {
         compiledYamlCache: this.compiledYamlCache,
       });
       this.queryFactories.set(compilers, await this.createQueryFactory(compilers));
+      this.modelVersions.set(compilers, versioned?.version);
       // A compile that a newer version superseded, or that finished on an
       // evicted instance, no longer describes what this entry holds. A background
       // compile is activated by its caller, once it swaps the model in.
@@ -773,7 +793,10 @@ export class CompilerApi {
     }
     const cubeNames = compilers.cubeEvaluator.cubeNames();
     return refusedCubeNames(
-      await checkCubeAccess([...cubeNames], context, { sqlApi: context?.sqlApi === true }),
+      await checkCubeAccess([...cubeNames], context, {
+        sqlApi: context?.sqlApi === true,
+        modelVersion: this.modelVersions.get(compilers),
+      }),
       cubeNames
     );
   }

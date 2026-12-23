@@ -85,6 +85,11 @@ describe('checkCubeAccess with a server', () => {
   let refusedOnPort: string[];
   let logged: string;
 
+  const models = new Map<string, { content: string, version: string }>();
+  // An app for the port and for each tenant, so that replacing the model of one leaves the others
+  const appOf = ({ securityContext }: any): string => securityContext?.tenant || (securityContext?.port ? 'port' : 'main');
+  const modelOf = (context: any) => models.get(appOf(context)) || { content: MODEL, version: `first of ${appOf(context)}` };
+
   const check: jest.Mock<ReturnType<CheckCubeAccessFn>, Parameters<CheckCubeAccessFn>> = jest.fn();
   const refuseListed: CheckCubeAccessFn = async (cubes, { securityContext }: any) => {
     const list = securityContext?.port ? refusedOnPort : securityContext?.refused || [];
@@ -101,9 +106,15 @@ describe('checkCubeAccess with a server', () => {
     const core: any = new CubejsServerCore({
       apiSecret: 'secret',
       driverFactory: () => driver,
-      repositoryFactory: () => ({
+      contextToAppId: appOf,
+      schemaVersion: (context: any) => modelOf(context).version,
+      repositoryFactory: (context: any) => ({
         localPath: () => '/mock/path',
-        dataSchemaFiles: async () => [{ fileName: 'model.yml', content: MODEL }],
+        dataSchemaFiles: async () => [{ fileName: 'model.yml', content: modelOf(context).content }],
+        versionedDataSchemaFiles: async () => {
+          const { content, version } = modelOf(context);
+          return { files: [{ fileName: 'model.yml', content }], version };
+        },
       }),
       logger: (message: string, params: any) => {
         logged += `${message} ${JSON.stringify(params)}\n`;
@@ -159,6 +170,9 @@ describe('checkCubeAccess with a server', () => {
     );
     return { message: json.mock.calls[0][0], status: status.mock.calls[0]?.[0] };
   };
+
+  /** The versions the option was asked about, with the cubes */
+  const askedOf = () => check.mock.calls.map(([cubes, , { modelVersion }]: any) => [modelVersion, [...cubes].sort()]);
 
   const idsOf = (infos: any[]) => infos.map(({ id }) => id);
 
@@ -413,6 +427,35 @@ describe('checkCubeAccess with a server', () => {
       }
     });
 
+    test.each([
+      ['pushed down', JOIN, 2],
+      ['alone', 'SELECT MEASURE(total) FROM secret', 1],
+    ])('SQL of an older model is checked with the version of that model, %s', async (_, sql, count) => {
+      const session = await connect();
+      const old = modelOf({ securityContext: { port: true } });
+
+      try {
+        await session.bind(sql);
+        models.set('port', { content: MODEL.replace(/t_customers/g, 't_customers_b'), version: `after ${old.version}` });
+        // Without background recompile, the next request waits for the new model
+        await call('sql', { port: true }, { query: { measures: ['orders.count'] } });
+        check.mockClear();
+        const { error, rows } = await session.execute();
+
+        expect(error).toBeUndefined();
+        expect(rows).toBeGreaterThan(0);
+        const asked = askedOf();
+        expect(asked).toHaveLength(count);
+        expect(asked).toContainEqual([`after ${old.version}`, [count === 2 ? 'orders' : 'secret']]);
+        if (count === 2) {
+          expect(asked).toContainEqual([old.version, ['orders', 'secret']]);
+        }
+        expect(driver.ran.join('\n')).not.toContain('/*');
+      } finally {
+        await session.close();
+      }
+    });
+
     // It is planned anew, so the cube isn't there any more
     test('a cursor follows the access at the time of its first fetch', async () => {
       const client = new Client({ host: '127.0.0.1', port: pgPort, user: 'user', password: 'password', database: 'db' });
@@ -429,6 +472,66 @@ describe('checkCubeAccess with a server', () => {
         await client.end();
       }
     });
+  });
+
+  describe('the version of the model', () => {
+    test('is that of each tenant', async () => {
+      for (const tenant of ['one', 'two', 'one']) {
+        check.mockClear();
+        await call('load', { tenant }, { query: { measures: ['orders.count'] } });
+        await call('meta', { tenant });
+        await call('getPreAggregations', { tenant });
+
+        expect(askedOf().map(([version]) => version)).toEqual(Array(3).fill(`first of ${tenant}`));
+      }
+    });
+
+    test('is asked for once per model of the jobs, and a refusal in any refuses all', async () => {
+      const body = {
+        action: 'post',
+        selector: {
+          contexts: ['one', 'two', 'one'].map(tenant => ({ securityContext: { tenant } })), timezones: ['UTC'], preAggregations: ['orders.plain'],
+        },
+      };
+      const { message: tokens } = await jobs(body, { tenant: 'one' });
+      expect(tokens).toHaveLength(3);
+      await jobs({ action: 'get', tokens }, { tenant: 'one' });
+      const versions = askedOf().map(([version]) => version);
+      expect(versions.sort()).toEqual(['first of one', 'first of one', 'first of two', 'first of two']);
+
+      check.mockImplementation(async (cubes, _, { modelVersion }: any) => (
+        modelVersion === 'first of two' ? { cubes: ['orders'], ...REFUSAL } : null
+      ));
+      expect((await jobs(body, { tenant: 'one' })).status).toBe(403);
+      expect((await jobs({ action: 'get', tokens }, { tenant: 'one' })).status).toBe(403);
+    });
+
+    test('is not in an answer or a log line', async () => {
+      const answers = [
+        await call('meta', LIMITED, { includeCompilerId: true }),
+        await call('sql', LIMITED, { query: { measures: ['secret.total'] } }),
+        await call('sql4sql', {}, { query: JOIN, disablePostProcessing: false }),
+      ];
+
+      expect(check).toHaveBeenCalled();
+      expect(answers.map(({ json }) => json).join()).not.toContain('first of');
+      expect(logged).not.toContain('modelVersion');
+    });
+  });
+
+  test('EXPLAIN on the Postgres port shows markers that tell nothing', async () => {
+    const client = new Client({ host: '127.0.0.1', port: pgPort, user: 'user', password: 'password', database: 'db' });
+    await client.connect();
+
+    try {
+      const text = JSON.stringify((await client.query(`EXPLAIN ${JOIN}`)).rows);
+      const markers = [...text.matchAll(/\/\*[0-9a-f]{32}:([0-9a-f]*)\*\//g)].map(([, hex]) => Buffer.from(hex, 'hex').toString());
+
+      expect(markers.length).toBeGreaterThan(0);
+      expect(markers.join()).not.toMatch(/orders|secret|first of|after/);
+    } finally {
+      await client.end();
+    }
   });
 
   test('no marker is logged', async () => {

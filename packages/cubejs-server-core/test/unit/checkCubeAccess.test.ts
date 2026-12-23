@@ -1,6 +1,6 @@
 import { createRequire } from 'module';
 import type { AddressInfo } from 'net';
-import { ApiGateway } from '@cubejs-backend/api-gateway';
+import { ApiGateway, UserError } from '@cubejs-backend/api-gateway';
 import type { CheckCubeAccessFn } from '@cubejs-backend/api-gateway';
 import { Writable } from 'stream';
 import { CompilerApi } from '../../src/core/CompilerApi';
@@ -477,6 +477,222 @@ cubes:
     } finally {
       await new Promise(resolve => server.close(resolve));
     }
+  });
+
+  describe('the version of the model', () => {
+    const B = SHOP.replace(/t_orders/g, 't_orders_b');
+    const BROKEN = SHOP.replace('relationship: many_to_one', 'relationship: nope');
+    const QUERY = { measures: ['orders.count'] };
+
+    type Files = { content: string, version?: string };
+
+    /** A model whose files can be replaced; `hold` keeps the next compile waiting for `release`. */
+    const createVersioned = async (first: Files, options: object = {}) => {
+      let files = first;
+      let schemaVersion = 1;
+      let release = () => {}; // eslint-disable-line @typescript-eslint/no-empty-function
+      let gate = Promise.resolve();
+      const versions: (string | undefined)[] = [];
+      const check = jest.fn(async (cubes: string[], context: any, { modelVersion }: any) => {
+        versions.push(modelVersion);
+        return refuseListed(cubes, context);
+      });
+      const filesOf = ({ content }: Files) => [{ fileName: 'model.yml', content }];
+      const repository = {
+        localPath: () => '/mock/path',
+        dataSchemaFiles: async () => filesOf(files),
+        versionedDataSchemaFiles: async () => {
+          const { version } = files;
+          const result = { files: filesOf(files), version };
+          await gate;
+          return result;
+        },
+      };
+      const compiled = jest.fn();
+      const api = new CompilerApi(repository, async () => 'postgres', {
+        logger: (message: string) => compiled(message),
+        sqlCache: true,
+        allowUngroupedWithoutPrimaryKey: true,
+        backgroundRecompile: true,
+        schemaVersion: () => `${schemaVersion}`,
+        checkCubeAccess: check,
+        ...options,
+      } as any);
+      await api.getCompilers();
+
+      return {
+        api,
+        check,
+        gateway: createGateway(api, { checkCubeAccess: check }),
+        hold: () => {
+          gate = new Promise<void>(resolve => {
+            release = resolve;
+          });
+        },
+        release: () => release(),
+        replace: (next: Files) => {
+          files = next;
+          schemaVersion += 1;
+        },
+        /** Until the compile that a request started is over */
+        settled: async () => {
+          await api.getCompilers();
+          await (api as any).pendingCompilers?.catch((): undefined => undefined);
+          await new Promise(resolve => {
+            setImmediate(resolve);
+          });
+        },
+        asked: () => versions.splice(0),
+      };
+    };
+
+    const requests: [string, string, object][] = [
+      ['load', 'load', { query: QUERY }],
+      ['sql', 'sql', { query: QUERY }],
+      ['dry-run', 'dryRun', { query: QUERY }],
+      ['a pre-aggregation match', 'preAggregationMatch', { queries: [QUERY] }],
+      ['a load of the SQL API', 'sqlApiLoad', { query: QUERY, apiType: 'sql' }],
+      ['subscribe', 'subscribe', {
+        query: QUERY, apiType: 'ws', subscribe: async (): Promise<void> => undefined, subscriptionState: async (): Promise<null> => null,
+      }],
+      ['meta', 'meta', {}],
+      ['extended meta', 'metaExtended', {}],
+    ];
+
+    test.each(requests)('%s names the model that answers while a new one compiles', async (_, method, props) => {
+      const model = await createVersioned({ content: SHOP, version: 'A' });
+
+      try {
+        model.hold();
+        model.replace({ content: B, version: 'version B' });
+        await call(model.gateway, method, {}, props);
+        await call(model.gateway, method, {}, props);
+        expect(model.asked()).toEqual(['A', 'A']);
+
+        model.release();
+        await model.settled();
+        const { json } = await call(model.gateway, method, {}, props);
+        expect(model.asked()).toEqual(['version B']);
+        expect(json).not.toMatch(/modelVersion|version B/);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('stays that of the model that answers when the new one does not compile', async () => {
+      const model = await createVersioned({ content: SHOP, version: 'A' });
+
+      try {
+        model.replace({ content: BROKEN, version: 'B' });
+        await model.settled();
+        expect((model.api as any).failedCompilerVersion).toBe('2');
+
+        const { status } = await call(model.gateway, 'load', {}, { query: QUERY });
+        expect(status).toBeUndefined();
+        await call(model.gateway, 'meta', {});
+        expect(model.asked()).toEqual(['A', 'A']);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('is of the files, whatever schemaVersion says', async () => {
+      const model = await createVersioned({ content: SHOP, version: 'A' });
+
+      try {
+        const before = await model.api.getCompilers();
+        model.replace({ content: SHOP, version: 'A' });
+        await model.settled();
+        expect(await model.api.getCompilers()).not.toBe(before);
+
+        await call(model.gateway, 'load', {}, { query: QUERY });
+        await call(model.gateway, 'meta', {});
+        expect(model.asked()).toEqual(['A', 'A']);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test.each([['', ''], [undefined, undefined]])('%j is handed over as it is', async (version, expected) => {
+      const model = await createVersioned({ content: SHOP, version });
+
+      try {
+        await call(model.gateway, 'load', {}, { query: QUERY });
+        await call(model.gateway, 'meta', {});
+        expect(model.asked()).toEqual([expected, expected]);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('is undefined for a repository without it', async () => {
+      await call(createGateway(compilerApi, { checkCubeAccess: refuseListed }), 'load', {}, { query: QUERY });
+      await call(createGateway(compilerApi, { checkCubeAccess: refuseListed }), 'meta', {});
+
+      expect(refuseListed.mock.calls.map((args: any[]) => args[2])).toEqual([{ sqlApi: false }, { sqlApi: false }]);
+    });
+
+    test('changes nothing without the option', async () => {
+      const model = await createVersioned({ content: SHOP, version: 'A' }, { checkCubeAccess: undefined });
+      const versioned = jest.spyOn((model.api as any).repository, 'versionedDataSchemaFiles');
+
+      try {
+        model.replace({ content: B, version: 'B' });
+        await model.settled();
+        const [actual, expected] = await Promise.all(
+          [model.api, createApi({ schemaVersion: () => '2' })].map(api => call(createGateway(api), 'meta', {}, { includeCompilerId: true }))
+        );
+
+        expect(versioned).not.toHaveBeenCalled();
+        expect(actual.message.cubes).toEqual(expected.message.cubes);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test.each([true, false])('the SQL is of the model that was checked, with backgroundRecompile %s', async (backgroundRecompile) => {
+      // By no rollup, whose SQL doesn't show the model
+      const unserved = { ...QUERY, dimensions: ['orders.customer_name'] };
+      const model = await createVersioned({ content: SHOP, version: 'A' }, { backgroundRecompile });
+
+      try {
+        model.check.mockImplementationOnce(async (_cubes, _context, { modelVersion }) => {
+          expect(modelVersion).toBe('A');
+          model.replace({ content: B, version: 'B' });
+          await model.settled();
+          return null;
+        });
+        await call(model.gateway, 'load', {}, { query: { ...unserved, total: true } });
+
+        expect(executeQuery).toHaveBeenCalledTimes(2);
+        executeQuery.mock.calls.forEach(([{ query }]) => expect(query).not.toContain('t_orders_b'));
+
+        await call(model.gateway, 'load', {}, { query: unserved });
+        expect(executeQuery.mock.calls[2][0].query).toContain('t_orders_b');
+        expect(model.asked()).toEqual(['B']);
+      } finally {
+        model.api.dispose();
+      }
+    });
+
+    test('an error of the model that was checked names none of its other cubes', async () => {
+      const model = await createVersioned({ content: SHOP, version: 'A' });
+
+      try {
+        const getSql = jest.spyOn(CompilerApi.prototype, 'getSql').mockImplementation(async () => {
+          // The new model doesn't have the cube
+          model.replace({ content: B.replace(/secret/g, 'other'), version: 'B' });
+          await model.settled();
+          throw new UserError('Can not join secret');
+        });
+        const { json } = await call(model.gateway, 'sql', {}, { query: QUERY }).finally(() => getSql.mockRestore());
+
+        expect(json).toContain('could not be run');
+        expect(json).not.toContain('secret');
+      } finally {
+        model.api.dispose();
+      }
+    });
   });
 
   describe('SQL API with the native layer', () => {

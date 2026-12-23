@@ -107,7 +107,15 @@ import {
   remapToQueryAdapterFormat,
 } from './query';
 import { cachedHandler } from './cached-handler';
-import { markCubes, readCubeMarkers, readCubeMarkersIn, refusedCubeNames, withoutCubeMarkers } from './cube-access';
+import {
+  markCubes,
+  mergeModelCubes,
+  readCubeMarkers,
+  readCubeMarkersIn,
+  refusedCubeNames,
+  withoutCubeMarkers,
+} from './cube-access';
+import type { ModelCubes } from './cube-access';
 import {
   CompletionInput,
   describeFailure,
@@ -129,6 +137,15 @@ import {
   transformJoins,
   transformPreAggregations,
 } from './helpers/transform-meta-extended';
+
+/** The compiler api on one compiled model. */
+type PinnedModel = { compilerApi: any, modelVersion?: string };
+
+/**
+ * What `checkCubeAccess` allowed a request: all of its cubes, the same per version of the model,
+ * and the api on the model that was checked, which the request has to go on with.
+ */
+type CheckedAccess = { cubes: Set<string>, models: ModelCubes[], compilerApi: any };
 
 type HandleErrorOptions = {
   e: any,
@@ -1704,9 +1721,9 @@ class ApiGateway {
     );
     if (this.options.checkCubeAccess) {
       const models = await Promise.all(jobContexts.map(async (jobContext) => {
-        const compilerApi = await this.getCompilerApi(await jobContext);
-        const selected = await compilerApi.preAggregations(preAggregationFilters(selector));
-        return { compilerApi, ids: selected.map(({ id }) => id) };
+        const model = await this.pinnedModel(await jobContext);
+        const selected = await model.compilerApi.preAggregations(preAggregationFilters(selector));
+        return { ...model, ids: selected.map(({ id }) => id) };
       }));
       // Of the caller: the security contexts of the jobs are theirs to choose
       await this.assertPreAggregationAccess(models, context, selector);
@@ -1823,7 +1840,7 @@ class ApiGateway {
 
     if (this.options.checkCubeAccess) {
       const models = await Promise.all(jobs.flatMap(({ job }) => (job ? [job] : [])).map(async (job) => ({
-        compilerApi: await this.getCompilerApi(await jobContext(job.context.securityContext)),
+        ...await this.pinnedModel(await jobContext(job.context.securityContext)),
         ids: [job.preagg],
       })));
       await this.assertPreAggregationAccess(models, context);
@@ -2048,8 +2065,8 @@ class ApiGateway {
     persistent = false,
     memberExpressions: boolean = false,
     cacheMode?: CacheMode,
-    markedCubes: string[] = [],
-  ): Promise<[QueryType, NormalizedQuery[], NormalizedQuery[], Set<string>?]> {
+    markedCubes: ModelCubes[] = [],
+  ): Promise<[QueryType, NormalizedQuery[], NormalizedQuery[], CheckedAccess?]> {
     let query = this.parseQueryParam(inputQuery);
 
     let queryType: QueryType = QueryTypeEnum.REGULAR_QUERY;
@@ -2072,7 +2089,10 @@ class ApiGateway {
     }, context);
 
     const startTime = new Date().getTime();
-    const compilerApi = await this.getCompilerApi(context);
+    // The check is worth nothing when the SQL comes from another model than the cubes
+    const model = this.options.checkCubeAccess &&
+      await this.withoutCubeNamesInErrors(query, context, () => this.pinnedModel(context));
+    const compilerApi = model ? model.compilerApi : await this.getCompilerApi(context);
     // The data model is read only for queries it takes to tell their paths apart
     let resolver: ReturnType<ApiGateway['memberPathResolver']> | undefined;
     const normalize = async (q: Query, allowMemberExpressions: boolean) => {
@@ -2112,8 +2132,7 @@ class ApiGateway {
 
     // The cubes of the request, only known with the option. Known limit: what row-level security
     // and `queryRewrite` add below isn't asked about.
-    const cubes = this.options.checkCubeAccess &&
-      await this.assertCubeAccess(queryNormalizationResult, compilerApi, context, markedCubes);
+    const access = model && await this.assertCubeAccess(queryNormalizationResult, model, context, markedCubes);
 
     let normalizedQueries: NormalizedQuery[] = await Promise.all(
       queryNormalizationResult.map(
@@ -2185,65 +2204,70 @@ class ApiGateway {
       }
     }
 
-    return [queryType, normalizedQueries, queryNormalizationResult.map((it) => remapToQueryAdapterFormat(it.normalizedQuery)), cubes];
+    return [queryType, normalizedQueries, queryNormalizationResult.map((it) => remapToQueryAdapterFormat(it.normalizedQuery)), access];
   }
 
   /**
    * Asks the `checkCubeAccess` option about the cubes of all queries of a request, once. It comes
    * before row-level security, `queryRewrite`, SQL generation and every result cache, so nothing
-   * has run for a request it refuses. Returns those cubes.
+   * has run for a request it refuses.
    *
    * @param markedCubes of the SQL that comes with the queries, see `markCubes`
    */
   private async assertCubeAccess(
     queries: { normalizedQuery: NormalizedQuery, hasExpressionsInQuery: boolean }[],
-    compilerApi: any,
+    { compilerApi, modelVersion }: PinnedModel,
     context: RequestContext,
-    markedCubes: string[]
-  ): Promise<Set<string>> {
+    markedCubes: ModelCubes[]
+  ): Promise<CheckedAccess> {
     const cubeNames: string[][] = await Promise.all(queries.map(async ({ normalizedQuery, hasExpressionsInQuery }) => {
       try {
         const query = hasExpressionsInQuery ? this.evalMemberExpressionsInQuery(normalizedQuery) : normalizedQuery;
         // With the security context, as the data model may choose what a member reads by it
         return await compilerApi.getQueryCubeNames(this.coerceForSqlQuery(query, context), context.requestId);
       } catch (e: any) {
-        throw await this.errorWithoutCubeNames(e, normalizedQuery, context);
+        throw await this.errorWithoutCubeNames(e, normalizedQuery, context, compilerApi);
       }
     }));
-    const cubes = new Set([...cubeNames.flat(), ...markedCubes]);
-    await this.assertCubesAllowed([...cubes], context);
-    return cubes;
+    const models = mergeModelCubes([{ cubes: cubeNames.flat(), modelVersion }, ...markedCubes]);
+    await this.assertCubesAllowed(models, context);
+    return { compilerApi, models, cubes: new Set(models.flatMap(({ cubes }) => cubes)) };
   }
 
   /**
    * A query of the SQL API can hold the SQL of other queries it is joined with. This is the query
    * without the markers of that SQL, which must stay out of cache keys and logs, and their cubes.
    */
-  private unmarkedQuery<T>(query: T, context: RequestContext): { value: T, cubes: string[] } {
-    return this.options.checkCubeAccess && context.sqlApi ? readCubeMarkersIn(query) : { value: query, cubes: [] };
+  private unmarkedQuery<T>(query: T, context: RequestContext): { value: T, models: ModelCubes[] } {
+    return this.options.checkCubeAccess && context.sqlApi ? readCubeMarkersIn(query) : { value: query, models: [] };
   }
 
   /** The same for SQL that was planned earlier. Without a marker nothing tells what it reads, so it doesn't run. */
-  private unmarkedSql(sql: string, context: RequestContext): { text: string, cubes: string[] } {
+  private unmarkedSql(sql: string, context: RequestContext): { text: string, models: ModelCubes[] } {
     if (!this.options.checkCubeAccess) {
-      return { text: sql, cubes: [] };
+      return { text: sql, models: [] };
     }
-    const { text, cubes } = readCubeMarkers(sql);
-    if (!cubes) {
+    const { text, models } = readCubeMarkers(sql);
+    if (!models) {
       this.log({ type: 'Cube Access Refused', error: 'The SQL has no marker of the cubes it reads' }, context);
       throw new CubejsHandlerError(403, 'Forbidden', 'The query could not be run.');
     }
-    return { text, cubes };
+    return { text, models };
+  }
+
+  /** The compiler api on one model, for the check and everything that relies on it. */
+  private async pinnedModel(context: RequestContext): Promise<PinnedModel> {
+    return (await this.getCompilerApi(context)).pinModel({ requestId: context.requestId });
   }
 
   /** Asks the option about `cubes`. Without the option, nothing is refused. */
   private async cubeAccessRefusal(
-    cubes: string[],
+    { cubes, modelVersion }: ModelCubes,
     context: RequestContext,
     sqlApi: boolean = context.sqlApi === true
   ): Promise<CubeAccessRefusal | null> {
     const { checkCubeAccess } = this.options;
-    const refusal = checkCubeAccess ? await checkCubeAccess([...new Set(cubes)], context, { sqlApi }) : null;
+    const refusal = checkCubeAccess ? await checkCubeAccess([...new Set(cubes)], context, { sqlApi, modelVersion }) : null;
     // A forgotten return value must not grant access
     if (!refusal && refusal !== null) {
       throw new Error(`checkCubeAccess must return a refusal or null, but it returned ${refusal}`);
@@ -2261,9 +2285,10 @@ class ApiGateway {
     return new CubejsHandlerError(403, 'Forbidden', message, undefined, code);
   }
 
-  /** Throws a 403 with the message and the code of the option when it refuses any of `cubes`. */
-  private async assertCubesAllowed(cubes: string[], context: RequestContext, sqlApi?: boolean): Promise<void> {
-    const refusal = await this.cubeAccessRefusal(cubes, context, sqlApi);
+  /** Throws a 403 with the message and the code of the option when it refuses any of the cubes. */
+  private async assertCubesAllowed(models: ModelCubes[], context: RequestContext, sqlApi?: boolean): Promise<void> {
+    const refusals = await Promise.all(models.map(model => this.cubeAccessRefusal(model, context, sqlApi)));
+    const refusal = refusals.find(answer => answer);
     if (refusal) {
       throw this.cubeAccessError(refusal, context, sqlApi);
     }
@@ -2275,28 +2300,34 @@ class ApiGateway {
     context: RequestContext
   ): Promise<void> {
     if (this.options.checkCubeAccess) {
-      const compilerApi = await this.getCompilerApi(context);
-      const ids = (preAggregations?.length ? preAggregations : await compilerApi.preAggregations()).map(({ id }) => id);
-      await this.assertPreAggregationAccess([{ compilerApi, ids }], context, { preAggregations: ids });
+      const model = await this.pinnedModel(context);
+      const ids = (preAggregations?.length ? preAggregations : await model.compilerApi.preAggregations()).map(({ id }) => id);
+      await this.assertPreAggregationAccess([{ ...model, ids }], context, { preAggregations: ids });
     }
   }
 
   /**
-   * Refuses pre-aggregations that read a refused cube, asking the option once for the models of all.
+   * Refuses pre-aggregations that read a refused cube, asking the option once per version for the
+   * models of all.
    *
    * @param named what the request names. What no model has is refused as well, with the same
    * answer: else the difference would tell a caller which refused ones exist.
    */
   private async assertPreAggregationAccess(
-    models: { compilerApi: any, ids: string[] }[],
+    models: (PinnedModel & { ids: string[] })[],
     context: RequestContext,
     named: Pick<PreAggsSelector, 'preAggregations' | 'cubes'> = {}
   ): Promise<void> {
-    const cubeNames: string[] = (await Promise.all(models.map(({ compilerApi }) => compilerApi.getCubeNames()))).flat();
-    const refusal = await this.cubeAccessRefusal(cubeNames, context);
-    const refused = new Set(refusedCubeNames(refusal, cubeNames));
+    const asked = mergeModelCubes(await Promise.all(models.map(
+      async ({ compilerApi, modelVersion }) => ({ cubes: await compilerApi.getCubeNames(), modelVersion })
+    )));
+    const answers = new Map(await Promise.all(asked.map(async (model) => {
+      const answer = await this.cubeAccessRefusal(model, context);
+      return [model.modelVersion, { refusal: answer, refused: new Set(refusedCubeNames(answer, model.cubes)) }] as const;
+    })));
 
-    const isAllowed = async ({ compilerApi, ids }: { compilerApi: any, ids: string[] }) => {
+    const isAllowed = async ({ compilerApi, modelVersion, ids }: PinnedModel & { ids: string[] }) => {
+      const { refusal, refused } = answers.get(modelVersion)!;
       const known = named.preAggregations?.length ? (await compilerApi.preAggregations()).map(({ id }) => id) : [];
       const namedHere = (named.preAggregations || []).filter(id => known.includes(id));
       if (!refusal) {
@@ -2307,14 +2338,16 @@ class ApiGateway {
     };
     const results = await Promise.all(models.map(isAllowed));
     const known = new Set(results.flatMap(({ namedHere }) => namedHere));
+    const knownCubes = new Set(asked.flatMap(({ cubes }) => cubes));
+    const isRefused = (name: string) => [...answers.values()].some(({ refused }) => refused.has(name));
 
     if (
       results.some(({ allowed }) => !allowed) ||
       named.preAggregations?.some(id => !known.has(id)) ||
-      named.cubes?.some(name => !cubeNames.includes(name) || refused.has(name))
+      named.cubes?.some(name => !knownCubes.has(name) || isRefused(name))
     ) {
       throw this.cubeAccessError(
-        refusal || { cubes: [], message: 'You don\'t have access to this pre-aggregation, or it doesn\'t exist.' },
+        [...answers.values()].find(({ refusal }) => refusal)?.refusal || { cubes: [], message: 'You don\'t have access to this pre-aggregation, or it doesn\'t exist.' },
         context
       );
     }
@@ -2329,9 +2362,10 @@ class ApiGateway {
     if (!this.options.checkCubeAccess) {
       return items;
     }
-    const compilerApi = await this.getCompilerApi(context);
+    const { compilerApi, modelVersion } = await this.pinnedModel(context);
     const cubeNames: string[] = await compilerApi.getCubeNames();
-    const refused = new Set(refusedCubeNames(await this.cubeAccessRefusal(cubeNames, context), cubeNames));
+    const refusal = await this.cubeAccessRefusal({ cubes: cubeNames, modelVersion }, context);
+    const refused = new Set(refusedCubeNames(refusal, cubeNames));
     if (!refused.size) {
       return items;
     }
@@ -2367,7 +2401,8 @@ class ApiGateway {
     }
 
     if (!result || (result as { error?: unknown }).error) {
-      const { cubeEvaluator }: { cubeEvaluator: any } = await (await this.getCompilerApi(context)).getCompilers({ requestId: context.requestId });
+      const { compilerApi, modelVersion } = await this.pinnedModel(context);
+      const { cubeEvaluator }: { cubeEvaluator: any } = await compilerApi.getCompilers();
       const named = new Set((sql.replace(/'[^']*'/g, ' ').match(/[\p{L}\p{N}_$]+/gu) || []).map(name => name.toLowerCase()));
       const cubeNames: string[] = cubeEvaluator.cubeNames();
       const cubes = cubeNames.filter(name => named.has(name.toLowerCase()));
@@ -2376,7 +2411,9 @@ class ApiGateway {
         const included = new Set(cubes.flatMap(name => cubeEvaluator.cubeFromPath(name).includedMembers || [])
           .flatMap(({ path, memberPath }) => `${path || ''}.${memberPath}`.split('.')));
         // The native layer read the metadata as the SQL API
-        await this.assertCubesAllowed([...cubes, ...cubeNames.filter(name => included.has(name))], context, true);
+        await this.assertCubesAllowed(
+          [{ cubes: [...cubes, ...cubeNames.filter(name => included.has(name))], modelVersion }], context, true
+        );
       }
     }
     if (failure) {
@@ -2427,15 +2464,16 @@ class ApiGateway {
    *
    * @param query as the caller sent it, not with the filters of row-level security or
    * `queryRewrite`. With null, only a text without any name is kept.
+   * @param compilerApi of the model that failed
    */
-  private async errorWithoutCubeNames(e: any, query: unknown, context: RequestContext): Promise<any> {
+  private async errorWithoutCubeNames(e: any, query: unknown, context: RequestContext, compilerApi?: any): Promise<any> {
     if (!this.options.checkCubeAccess || [e?.error, e?.message].some(text => WAITING_ERROR.test(text))) {
       return e;
     }
 
     // Of the gateway, and of the schema compiler
     const isUserError = e instanceof UserError || e?.type === 'UserError';
-    if (isUserError && await this.namesOnlyWhatWasSent(String(e.message), query, context)) {
+    if (isUserError && await this.namesOnlyWhatWasSent(String(e.message), query, context, compilerApi)) {
       return e;
     }
 
@@ -2444,11 +2482,16 @@ class ApiGateway {
   }
 
   /** Runs `run` with the errors of `errorWithoutCubeNames`. Without `checkCubeAccess` just runs it. */
-  private async withoutCubeNamesInErrors<T>(query: unknown, context: RequestContext, run: () => Promise<T>): Promise<T> {
+  private async withoutCubeNamesInErrors<T>(
+    query: unknown,
+    context: RequestContext,
+    run: () => Promise<T>,
+    compilerApi?: any
+  ): Promise<T> {
     try {
       return await run();
     } catch (e: any) {
-      throw await this.errorWithoutCubeNames(e, query, context);
+      throw await this.errorWithoutCubeNames(e, query, context, compilerApi);
     }
   }
 
@@ -2458,9 +2501,9 @@ class ApiGateway {
   }
 
   /** Neither a cube of the data model nor a quoted name in `text` is missing in `query`. */
-  private async namesOnlyWhatWasSent(text: string, query: unknown, context: RequestContext): Promise<boolean> {
+  private async namesOnlyWhatWasSent(text: string, query: unknown, context: RequestContext, compilerApi?: any): Promise<boolean> {
     try {
-      const { cubeEvaluator } = await (await this.getCompilerApi(context)).getCompilers({ requestId: context.requestId });
+      const { cubeEvaluator } = await (compilerApi ?? await this.getCompilerApi(context)).getCompilers({ requestId: context.requestId });
       const sent = comparableNames(JSON.stringify(query));
       const named = comparableNames(text);
       const quoted = comparableNames((text.match(/'[^']*'|"[^"]*"|`[^`]*`|[\w$]+(?:\.[\w$]+)+/g) || []).join(' '));
@@ -2640,7 +2683,7 @@ class ApiGateway {
     const requestStarted = new Date();
     const method = resolveMethod(httpMethod, apiType ?? context?.apiType);
     const releaseInFlight = this.beginCompletion(method);
-    const { value: query, cubes: markedCubes } = this.unmarkedQuery(markedQuery, context);
+    const { value: query, models: markedCubes } = this.unmarkedQuery(markedQuery, context);
     const queryForLog = this.snapshotQueryForLog(query);
     let failure: { e: unknown } | undefined;
     let normalizedQueryType: string | undefined;
@@ -2648,12 +2691,12 @@ class ApiGateway {
     try {
       await this.assertApiScope('sql', context.securityContext);
 
-      const [queryType, normalizedQueries, , cubes] =
+      const [queryType, normalizedQueries, , access] =
         await this.getNormalizedQueries(query, context, disableLimitEnforcing, memberExpressions, undefined, markedCubes);
       normalizedQueryType = queryType;
 
       const sqlQueries = await this.withoutCubeNamesInErrors(query, context, () => Promise.all<any>(
-        normalizedQueries.map(async (normalizedQuery) => (await this.getCompilerApi(context)).getSql(
+        normalizedQueries.map(async (normalizedQuery) => (access?.compilerApi ?? await this.getCompilerApi(context)).getSql(
           this.coerceForSqlQuery({ ...normalizedQuery, memberToAlias, expressionParams, disableExternalPreAggregations }, context),
           {
             includeDebugInfo: this.devServer || context.signedWithPlaygroundAuthSecret,
@@ -2661,12 +2704,12 @@ class ApiGateway {
             includeTransformedQuery: true,
           }
         ))
-      ));
+      ), access?.compilerApi);
 
       const toQuery = (sqlQuery) => ({
-        ...(cubes && !context.sqlApi ? sqlResultWithin(this.sanitizeSqlQuery(sqlQuery), cubes) : sqlQuery),
+        ...(access && !context.sqlApi ? sqlResultWithin(this.sanitizeSqlQuery(sqlQuery), access.cubes) : sqlQuery),
         // The SQL API plans with the whole result, and sends the SQL back to `sqlApiLoad` to run it
-        ...(cubes && context.sqlApi ? { sql: [markCubes(sqlQuery.sql[0], cubes), ...sqlQuery.sql.slice(1)] } : {}),
+        ...(access && context.sqlApi ? { sql: [markCubes(sqlQuery.sql[0], access.models), ...sqlQuery.sql.slice(1)] } : {}),
         order: R.fromPairs(sqlQuery.order.map(({ id: key, desc }) => [key, desc ? 'desc' : 'asc']))
       });
 
@@ -2911,13 +2954,14 @@ class ApiGateway {
 
       const compilerApi = await this.getCompilerApi(context);
       const matches = await Promise.all(queries.map(async (markedQuery) => {
-        const { value: query, cubes: markedCubes } = this.unmarkedQuery(markedQuery, context);
-        const [, normalizedQueries] = await this.getNormalizedQueries(query, context, true, true, undefined, markedCubes);
+        const { value: query, models: markedCubes } = this.unmarkedQuery(markedQuery, context);
+        const [, normalizedQueries, , access] = await this.getNormalizedQueries(query, context, true, true, undefined, markedCubes);
+        const checkedApi = access?.compilerApi ?? compilerApi;
         const results = await Promise.all(normalizedQueries.map(async (normalizedQuery) => {
-          const sqlQuery: any = await this.withoutCubeNamesInErrors(query, context, () => compilerApi.getSql(
+          const sqlQuery: any = await this.withoutCubeNamesInErrors(query, context, () => checkedApi.getSql(
             this.coerceForSqlQuery({ ...normalizedQuery, disableExternalPreAggregations: false }, context),
             { preAggregationsOnly: true },
-          ));
+          ), checkedApi);
           // A lambda rollup unioned with source data loads fresh rows with the filters of
           // one cube query, which the pushed-down SQL does not have in general
           return Boolean(sqlQuery.external) &&
@@ -3075,17 +3119,17 @@ class ApiGateway {
     try {
       await this.assertApiScope('data', context.securityContext);
 
-      const [queryType, _, normalizedQueries, cubes] = await this.getNormalizedQueries(query, context, undefined, undefined);
+      const [queryType, _, normalizedQueries, access] = await this.getNormalizedQueries(query, context, undefined, undefined);
 
       const sqlQueries = await this.withoutCubeNamesInErrors(query, context, () => Promise.all<any>(
-        normalizedQueries.map(async (normalizedQuery) => (await this.getCompilerApi(context)).getSql(
+        normalizedQueries.map(async (normalizedQuery) => (access?.compilerApi ?? await this.getCompilerApi(context)).getSql(
           this.coerceForSqlQuery(normalizedQuery, context),
           {
             includeDebugInfo: this.devServer || context.signedWithPlaygroundAuthSecret,
             includeTransformedQuery: true,
           }
         ))
-      ));
+      ), access?.compilerApi);
 
       await res({
         queryType,
@@ -3093,7 +3137,7 @@ class ApiGateway {
         queryOrder: sqlQueries.map((sqlQuery) => R.fromPairs(
           sqlQuery.order.map(({ id: member, desc }) => [member, desc ? 'desc' : 'asc'])
         )),
-        transformedQueries: sqlQueries.map((sqlQuery) => (cubes ? this.sanitizeSqlQuery(sqlQuery) : sqlQuery).canUseTransformedQuery),
+        transformedQueries: sqlQueries.map((sqlQuery) => (access ? this.sanitizeSqlQuery(sqlQuery) : sqlQuery).canUseTransformedQuery),
         pivotQuery: getPivotQuery(queryType, normalizedQueries)
       });
     } catch (e: any) {
@@ -3111,18 +3155,19 @@ class ApiGateway {
   private async getSqlQueriesInternal(
     context: RequestContext,
     normalizedQueries: (NormalizedQuery)[],
+    access?: CheckedAccess,
   ): Promise<Array<any>> {
     const sqlQueries = await Promise.all(
       normalizedQueries.map(
         async (normalizedQuery, index) => {
           const loadRequestSQLStarted = new Date();
-          const compilerApi = await this.getCompilerApi(context);
+          const compilerApi = access?.compilerApi ?? await this.getCompilerApi(context);
           const sqlQueryRaw = await this.withoutCubeNamesInErrors(null, context, () => compilerApi
             .getSql(
               this.coerceForSqlQuery(normalizedQuery, context),
               // Only the dev/Playground load response returns the transformed query.
               { includeTransformedQuery: this.devServer || !!context.signedWithPlaygroundAuthSecret }
-            ));
+            ), compilerApi);
           const sqlQuery = this.sanitizeSqlQuery(sqlQueryRaw);
 
           this.log({
@@ -3175,6 +3220,7 @@ class ApiGateway {
     context: RequestContext,
     normalizedQuery: NormalizedQuery,
     sqlQuery: any,
+    access?: CheckedAccess,
   ): Promise<ResultWrapper> {
     const queries: QueryBody[] = [{
       ...sqlQuery,
@@ -3198,6 +3244,7 @@ class ApiGateway {
       const [totalQuery] = await this.getSqlQueriesInternal(
         context,
         [normalizedTotal],
+        access,
       );
       queries.push({
         ...totalQuery,
@@ -3324,14 +3371,15 @@ class ApiGateway {
     stream: stream.Writable;
   }> {
     const requestStarted = new Date();
-    const { value: query, cubes: markedCubes } = this.unmarkedQuery(markedQuery, context);
+    const { value: query, models: markedCubes } = this.unmarkedQuery(markedQuery, context);
 
     try {
       this.log({ type: 'Load Request', query, streaming: true }, context);
-      const [, normalizedQueries] = await this.getNormalizedQueries(query, context, true, false, undefined, markedCubes);
+      const [, normalizedQueries, , access] = await this.getNormalizedQueries(query, context, true, false, undefined, markedCubes);
       const sqlQuery = (await this.getSqlQueriesInternal(
         context,
-        normalizedQueries.map(q => ({ ...q, disableExternalPreAggregations: true }))
+        normalizedQueries.map(q => ({ ...q, disableExternalPreAggregations: true })),
+        access
       ))[0];
       const q: QueryBody = {
         ...sqlQuery,
@@ -3405,7 +3453,7 @@ class ApiGateway {
         query
       }, context);
 
-      const [queryType, normalizedQueries, , cubes] =
+      const [queryType, normalizedQueries, , access] =
         await this.getNormalizedQueries(query, context, false, false, cacheMode);
       normalizedQueryType = queryType;
 
@@ -3420,18 +3468,18 @@ class ApiGateway {
         );
       }
 
-      let metaConfigResult = await (await this
-        .getCompilerApi(context)).metaConfig(request.context, {
+      const compilerApi = access?.compilerApi ?? await this.getCompilerApi(context);
+      let metaConfigResult = await compilerApi.metaConfig(request.context, {
         requestId: context.requestId,
         skipAccessCheck: true,
       });
 
       metaConfigResult = this.filterVisibleItemsInMeta(context, metaConfigResult);
       const memberTarget = this.memberTarget(
-        normalizedQueries.some(q => this.hasLongMemberPaths(q)) ? await this.memberPathResolver(context) : undefined
+        normalizedQueries.some(q => this.hasLongMemberPaths(q)) ? await this.memberPathResolver(context, access?.compilerApi) : undefined
       );
 
-      const sqlQueries = await this.getSqlQueriesInternal(context, normalizedQueries);
+      const sqlQueries = await this.getSqlQueriesInternal(context, normalizedQueries, access);
 
       const results = await Promise.all(
         normalizedQueries.map(async (normalizedQuery, index) => {
@@ -3442,6 +3490,7 @@ class ApiGateway {
             context,
             normalizedQuery,
             sqlQueries[index],
+            access,
           );
 
           const annotation = prepareAnnotation(
@@ -3458,7 +3507,7 @@ class ApiGateway {
             resType,
             // The SQL API parses these values back, so it always gets the naive format
             apiType !== 'sql' && getEnv('timestampWithOffset'),
-            cubes,
+            access?.cubes,
           );
         })
       );
@@ -3542,11 +3591,11 @@ class ApiGateway {
       const pushedDown = request.sqlQuery && this.unmarkedSql(request.sqlQuery[0], context);
 
       // The SQL may join several cube queries, of which `query` is one
-      const [queryType, normalizedQueries, , cubes] = await this.getNormalizedQueries(
-        query, context, request.streaming, request.memberExpressions, cacheMode, [...unmarked.cubes, ...pushedDown?.cubes || []]
+      const [queryType, normalizedQueries, , access] = await this.getNormalizedQueries(
+        query, context, request.streaming, request.memberExpressions, cacheMode, [...unmarked.models, ...pushedDown?.models || []]
       );
 
-      const compilerApi = await this.getCompilerApi(context);
+      const compilerApi = access?.compilerApi ?? await this.getCompilerApi(context);
       let metaConfigResult = await compilerApi.metaConfig(request.context, {
         requestId: context.requestId,
         skipAccessCheck: true,
@@ -3554,7 +3603,7 @@ class ApiGateway {
 
       metaConfigResult = this.filterVisibleItemsInMeta(context, metaConfigResult);
       const memberTarget = this.memberTarget(
-        normalizedQueries.some(q => this.hasLongMemberPaths(q)) ? await this.memberPathResolver(context) : undefined
+        normalizedQueries.some(q => this.hasLongMemberPaths(q)) ? await this.memberPathResolver(context, access?.compilerApi) : undefined
       );
 
       // A pushed down `sqlQuery` is rendered in the dialect of the data source it runs
@@ -3567,7 +3616,8 @@ class ApiGateway {
       const sqlQueries = await this
         .getSqlQueriesInternal(
           context,
-          normalizedQueries.map(q => ({ ...q, disableExternalPreAggregations }))
+          normalizedQueries.map(q => ({ ...q, disableExternalPreAggregations })),
+          access
         );
 
       let results: any[];
@@ -3650,7 +3700,7 @@ class ApiGateway {
             // `prepareResultTransformData`: this branch serves the SQL API,
             // which is not a Playground path, and its result object carries
             // none of the other dev-only fields either.
-            usedPreAggregations: publicUsedPreAggregations(usedPreAggregationsWithin(response.usedPreAggregations, cubes)),
+            usedPreAggregations: publicUsedPreAggregations(usedPreAggregationsWithin(response.usedPreAggregations, access?.cubes)),
             external: response.external,
           }];
         }
@@ -3674,6 +3724,7 @@ class ApiGateway {
               context,
               normalizedQuery,
               sqlQueries[index],
+              access,
             );
 
             return this.prepareResultTransformData(
@@ -3685,7 +3736,7 @@ class ApiGateway {
               response,
               ResultType.COLUMNAR,
               false,
-              cubes,
+              access?.cubes,
             );
           })
         );
