@@ -315,6 +315,776 @@ views:
     });
   });
 
+  describe('getQueryCubeNames', () => {
+    const plainCube = (name: string, extra = '') => `
+  - name: ${name}
+    sql_table: ${name}
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: name
+        sql: name
+        type: string
+    measures:
+      - name: count
+        type: count
+${extra}`;
+    const join = (to: string, relationship = 'many_to_one', alias?: string) => `
+      - name: ${to}
+        ${alias ? `alias: ${alias}` : ''}
+        sql: "{CUBE}.${to}_id = {${to}}.id"
+        relationship: ${relationship}`;
+
+    const model = `
+cubes:
+${['regions', 'countries', 'invoices', 'couriers'].map(name => plainCube(name)).join('')}
+${plainCube('people', `    joins:${join('countries')}`)}
+${plainCube('accounts', `    joins:${join('invoices', 'one_to_many')}`)}
+${plainCube('devices', `    joins:${join('regions')}`)}
+${plainCube('campaigns', `    joins:${join('regions')}`)}
+${plainCube('visits', `    joins:${join('devices')}`)}
+${plainCube('signups', `    joins:${join('campaigns')}`)}
+  - name: customers
+    sql_table: customers
+    joins:${join('regions')}${join('accounts', 'one_to_many')}
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: name
+        sql: name
+        type: string
+      - name: invoice_count
+        sql: "{invoices.count}"
+        type: number
+        sub_query: true
+    segments:
+      - name: big
+        sql: "{CUBE}.big"
+  - name: orders
+    sql_table: orders
+    joins:${join('customers')}${join('people', 'many_to_one', 'buyer')}${join('couriers')}
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: status
+        sql: status
+        type: string
+      - name: created_at
+        sql: created_at
+        type: time
+      - name: currency
+        type: switch
+        values: [EUR, USD]
+      - name: contact
+        type: string
+        case:
+          switch: "{CUBE.currency}"
+          when:
+            - value: EUR
+              sql: "{CUBE.status}"
+          else:
+            sql: "{customers.name}"
+      - name: buyer_country
+        sql: "{buyer.countries.name}"
+        type: string
+    measures:
+      - name: count
+        type: count
+      - name: amount
+        sql: amount
+        type: sum
+      - name: amount_by_region
+        multi_stage: true
+        sql: "{amount}"
+        type: sum
+        add_group_by: [regions.name]
+      - name: amount_in_region
+        multi_stage: true
+        sql: "{amount}"
+        type: number
+        filter:
+          include:
+            - member: regions.name
+              operator: equals
+              values: [north]
+      - name: courier_rank
+        multi_stage: true
+        type: rank
+        order_by:
+          - sql: "{couriers.count}"
+            dir: asc
+      - name: amount_if_paid
+        multi_stage: true
+        type: number
+        case:
+          switch: "{CUBE.currency}"
+          when:
+            - value: EUR
+              sql: "{CUBE.amount}"
+          else:
+            sql: "{couriers.count}"
+      - name: amount_formatted
+        sql: amount
+        type: sum
+        format:
+          sql: "MAX({couriers.name})"
+  - name: fiscal
+    calendar: true
+    sql_table: fiscal
+    joins:${join('regions')}${join('couriers')}
+    dimensions:
+      - name: at
+        sql: at
+        type: time
+        primary_key: true
+        granularities:
+          - name: month
+            sql: "{regions.name}"
+  - name: events
+    sql_table: events
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: at
+        sql: at
+        type: time
+    measures:
+      - name: count
+        type: count
+    pre_aggregations:
+      - name: main
+        measures: [CUBE.count]
+        time_dimension: CUBE.at
+        granularity: day
+        partition_granularity: month
+      - name: all_events
+        type: rollup_lambda
+        rollups: [events_archive.main, CUBE.main]
+  - name: events_archive
+    sql_table: events_archive
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: at
+        sql: at
+        type: time
+    measures:
+      - name: count
+        type: count
+    pre_aggregations:
+      - name: main
+        measures: [CUBE.count]
+        time_dimension: CUBE.at
+        granularity: day
+        partition_granularity: month
+
+views:
+  - name: sales
+    cubes:
+      - join_path: orders
+        includes: [count, amount, amount_by_region]
+      - join_path: orders.customers.regions
+        prefix: true
+        includes: [name, count]
+      - join_path: orders.couriers
+        prefix: true
+        includes: [count]
+`;
+    const contextModel = `
+cube('guarded', {
+  sql: 'SELECT * FROM guarded',
+  joins: { regions: { sql: \`\${CUBE}.region_id = \${regions}.id\`, relationship: 'belongsTo' } },
+  dimensions: {
+    id: { sql: 'id', type: 'number', primaryKey: true },
+    label: { sql: \`\${SECURITY_CONTEXT.manager.unsafeValue() ? regions.name : CUBE.id}\`, type: 'string' },
+  },
+});
+`;
+
+    const createApi = (files: () => { fileName: string, content: string }[], schemaVersion = () => '1', dbType: 'postgres' | 'sqlite' = 'postgres') => new CompilerApi(
+      { localPath: () => '/mock/path', dataSchemaFiles: async () => files() },
+      async () => dbType,
+      {
+        externalDbType: 'cubestore',
+        logger: () => {}, // eslint-disable-line @typescript-eslint/no-empty-function
+        sqlCache: true,
+        schemaVersion,
+      }
+    );
+
+    const modelFiles = () => [{ fileName: 'model.yml', content: model }, { fileName: 'guarded.js', content: contextModel }];
+
+    // One compiled model for all queries, as compiling it is most of the work
+    let compilerApi: CompilerApi;
+
+    beforeAll(async () => {
+      compilerApi = createApi(modelFiles);
+      await compilerApi.getCompilers();
+    }, 60000);
+
+    afterAll(() => compilerApi.dispose());
+
+    const PLANNERS = [{ planner: 'Tesseract', native: 'true' }, { planner: 'legacy', native: 'false' }];
+
+    const withPlanner = async (native: string, run: () => Promise<void>) => {
+      const before = process.env.CUBEJS_TESSERACT_SQL_PLANNER;
+      process.env.CUBEJS_TESSERACT_SQL_PLANNER = native;
+
+      try {
+        await run();
+      } finally {
+        if (before === undefined) {
+          delete process.env.CUBEJS_TESSERACT_SQL_PLANNER;
+        } else {
+          process.env.CUBEJS_TESSERACT_SQL_PLANNER = before;
+        }
+      }
+    };
+
+    /** Every table the SQL reads must belong to one of `cubes`. Tables are named `<cube>` or `t_<cube>`. */
+    const expectSqlWithin = async (api: CompilerApi, query: any, cubes: string[]) => {
+      const { sql: [sql] } = await api.getSql({ timezone: 'UTC', ...query });
+      const known = (await api.getCompilers()).cubeEvaluator.cubeNames().sort((a, b) => b.length - a.length);
+      const read = new Set([...sql.matchAll(/\b(?:FROM|JOIN)\s+(?:(\w+)\.)?"?([a-z]\w*)"?/gi)].map(([, schema, table]) => (
+        // A rollup table is named `<schema>.<cube>_<rollup>`
+        known.find(cube => (schema ? table.startsWith(`${cube}_`) : table.replace(/^t_/, '') === cube))
+      )).filter(Boolean));
+
+      expect(read.size).toBeGreaterThan(0);
+      expect(cubes).toEqual(expect.arrayContaining([...read]));
+    };
+
+    const cubesOf = async (query: any) => [...await compilerApi.getQueryCubeNames({ timezone: 'UTC', ...query })].sort();
+
+    const CASES: [string, any, string[]][] = [
+      ['a measure', { measures: ['orders.count'] }, ['orders']],
+      ['a dimension', { dimensions: ['customers.name'] }, ['customers']],
+      ['a cube only in a join path', { measures: ['orders.count'], dimensions: ['regions.name'] }, ['customers', 'orders', 'regions']],
+      ['a cube only in a filter', {
+        measures: ['orders.count'], filters: [{ member: 'customers.name', operator: 'equals', values: ['a'] }],
+      }, ['customers', 'orders']],
+      ['a cube only in a nested filter', {
+        measures: ['orders.count'],
+        filters: [{ or: [
+          { member: 'orders.status', operator: 'set' },
+          { and: [{ member: 'regions.name', operator: 'equals', values: ['a'] }, { member: 'orders.status', operator: 'set' }] },
+        ] }],
+      }, ['customers', 'orders', 'regions']],
+      ['a cube only in a measure filter', {
+        dimensions: ['orders.status'], filters: [{ member: 'couriers.count', operator: 'gt', values: ['1'] }],
+      }, ['couriers', 'orders']],
+      ['a cube only in a segment', { measures: ['orders.count'], segments: ['customers.big'] }, ['customers', 'orders']],
+      ['a cube only in a time dimension', {
+        dimensions: ['couriers.name'], timeDimensions: [{ dimension: 'orders.created_at', granularity: 'day' }],
+      }, ['couriers', 'orders']],
+      ['a cube only in the order of a normalized query', { measures: ['orders.count'], order: [['customers.name', 'asc']] }, ['customers', 'orders']],
+      ['a cube only in the order of an adapter query', { measures: ['orders.count'], order: [{ id: 'customers.name', desc: false }] }, ['customers', 'orders']],
+      ['a cube instance behind a join alias', { measures: ['orders.count'], dimensions: ['orders.buyer.name'] }, ['orders', 'people']],
+      ['every cube on a path through a join alias', { dimensions: ['orders.buyer.countries.name'] }, ['countries', 'orders', 'people']],
+      ['a member that reads through a join alias', { dimensions: ['orders.buyer_country'] }, ['countries', 'orders', 'people']],
+      ['a long member path without an alias', { dimensions: ['orders.customers.name'] }, ['customers', 'orders']],
+      ['join hints', { measures: ['orders.count'], joinHints: [['orders', 'customers', 'regions']] }, ['customers', 'orders', 'regions']],
+      ['a view with every cube it includes', { measures: ['sales.count'] }, ['couriers', 'orders', 'regions', 'sales']],
+      ['the join path of a view', { dimensions: ['sales.regions_name'] }, ['couriers', 'customers', 'orders', 'regions', 'sales']],
+      ['a subquery dimension with the joins inside it', { dimensions: ['customers.invoice_count'] }, ['accounts', 'customers', 'invoices']],
+      ['the joins of several facts', {
+        measures: ['visits.count', 'signups.count'], dimensions: ['regions.name'],
+      }, ['campaigns', 'devices', 'regions', 'signups', 'visits']],
+      ['the grain a multi-stage measure adds', { measures: ['orders.amount_by_region'] }, ['customers', 'orders', 'regions']],
+      ['the filter a multi-stage measure adds', { measures: ['orders.amount_in_region'] }, ['customers', 'orders', 'regions']],
+      ['the order of a rank measure', { measures: ['orders.courier_rank'], dimensions: ['orders.status'] }, ['couriers', 'orders']],
+      ['the grain a multi-stage measure adds behind a view', { measures: ['sales.amount_by_region'] }, ['couriers', 'customers', 'orders', 'regions', 'sales']],
+      ['the branches of a measure case', { measures: ['orders.amount_if_paid'] }, ['couriers', 'orders']],
+      ['the branches of a dimension case', { dimensions: ['orders.contact'] }, ['customers', 'orders']],
+      ['the format of a measure', { measures: ['orders.amount_formatted'] }, ['couriers', 'orders']],
+      ['the granularities of a calendar', {
+        timeDimensions: [{ dimension: 'fiscal.at', granularity: 'month' }],
+      }, ['fiscal', 'regions']],
+      ['the cubes whose rollups a lambda pre-aggregation adds', { measures: ['events.count'] }, ['events', 'events_archive']],
+      ['a member expression', {
+        measures: [{
+          // eslint-disable-next-line no-template-curly-in-string, no-new-func
+          expression: new Function('orders', 'customers', 'return `MAX(${customers.name})`'),
+          cubeName: 'orders',
+          name: 'expr',
+          expressionName: 'expr',
+          definition: 'expr-1',
+        }],
+      }, ['customers', 'orders']],
+      ['the condition of a pushed down subquery join', {
+        measures: ['orders.count'],
+        subqueryJoins: [{
+          sql: 'SELECT 1 AS x',
+          alias: 'sub',
+          joinType: 'LEFT',
+          // eslint-disable-next-line no-template-curly-in-string, no-new-func
+          on: { expression: new Function('customers', 'return `${customers.name} = sub.x`'), cubeName: 'customers', name: 'on', definition: 'on-1' },
+        }],
+      }, ['customers', 'orders']],
+    ];
+
+    test.each(CASES)('includes %s', async (_, query, expected) => {
+      expect(await cubesOf(query)).toEqual(expected);
+      await expectSqlWithin(compilerApi, query, expected);
+    });
+
+    test('includes every table the legacy planner reads', async () => {
+      const unsupported: string[] = [];
+
+      await withPlanner('false', async () => {
+        // An own instance: the names of `compilerApi` are cached for the other planner
+        const api = createApi(modelFiles);
+
+        for (const [name, query] of CASES) {
+          const isPlanned = await api.getSql({ timezone: 'UTC', ...query }).then(() => true, () => false);
+
+          if (isPlanned) {
+            await expectSqlWithin(api, query, await api.getQueryCubeNames({ timezone: 'UTC', ...query }));
+          } else {
+            unsupported.push(name);
+          }
+        }
+        api.dispose();
+      });
+
+      // Three need join aliases, one a join per fact
+      expect(unsupported).toEqual([
+        'a cube instance behind a join alias',
+        'every cube on a path through a join alias',
+        'a member that reads through a join alias',
+        'the joins of several facts',
+      ]);
+    }, 60000);
+
+    const tableCube = (name: string, joins: string[], extra = '') => `
+  - name: ${name}
+    sql_table: t_${name}
+    ${joins.length ? `joins:${joins.map(to => join(to)).join('')}` : ''}
+    dimensions:
+      - name: id
+        sql: id
+        type: number
+        primary_key: true
+      - name: name
+        sql: name
+        type: string
+    measures:
+      - name: count
+        type: count
+      - name: total
+        sql: total
+        type: sum
+${extra}`;
+
+    const withModel = async (content: string, run: (api: CompilerApi) => Promise<void>, dbType?: 'sqlite') => {
+      const api = createApi(() => [{ fileName: 'model.yml', content }], undefined, dbType);
+
+      try {
+        await run(api);
+      } finally {
+        api.dispose();
+      }
+    };
+
+    test.each(PLANNERS)('includes the path the $planner planner takes through a cyclic join graph', async ({ native }) => {
+      const cyclic = `
+cubes:
+${tableCube('customers', ['secret'])}
+${tableCube('secret', ['orders'])}
+${tableCube('orders', ['sites'])}
+${tableCube('sites', ['customers'])}
+`;
+
+      await withPlanner(native, () => withModel(cyclic, async (api) => {
+        for (const query of [
+          { measures: ['orders.count'], dimensions: ['customers.name'] },
+          { measures: ['orders.count'], filters: [{ member: 'customers.name', operator: 'set' }] },
+        ] as any[]) {
+          await expectSqlWithin(api, query, await api.getQueryCubeNames({ timezone: 'UTC', ...query }));
+        }
+      }));
+    }, 60000);
+
+    test('includes the cubes of the default filters of a view', async () => {
+      const view = (name: string, unless: string) => `
+  - name: ${name}
+    cubes:
+      - join_path: jobs
+        includes: [count, name]
+      - join_path: jobs.secret
+        prefix: true
+        includes: [name]
+    default_filters:
+      - member: secret_name
+        operator: equals
+        values: [x]
+        ${unless}
+`;
+
+      await withModel(`
+cubes:
+${tableCube('jobs', ['secret'])}
+${tableCube('secret', [])}
+
+views:
+${view('v', '')}
+${view('w', 'unless: [name]')}
+`, async (api) => {
+        const filters = (name: string) => [{ member: `${name}.name`, operator: 'set' }];
+
+        for (const query of [
+          { measures: ['v.count'] },
+          { measures: ['w.count'] },
+          // Releases the filter, which still counts
+          { measures: ['w.count'], filters: filters('w') },
+        ] as any[]) {
+          const names = await api.getQueryCubeNames({ timezone: 'UTC', ...query });
+          expect([...names].sort()).toEqual(['jobs', 'secret', query.measures[0].split('.')[0]].sort());
+          await expectSqlWithin(api, query, names);
+        }
+      });
+    }, 60000);
+
+    test('includes the cubes the time shift of a calendar reads', async () => {
+      await withModel(`
+cubes:
+${tableCube('sales', ['fiscal'], `      - name: last_month
+        multi_stage: true
+        sql: "{count}"
+        type: number
+        time_shift:
+          - interval: 1 month
+            type: prior`)}
+  - name: fiscal
+    calendar: true
+    sql_table: t_fiscal
+    joins:${join('periods')}
+    dimensions:
+      - name: at
+        sql: at
+        type: time
+        primary_key: true
+        time_shift:
+          - interval: 1 month
+            type: prior
+            sql: "{periods.name}"
+${tableCube('periods', [])}
+`, async (api) => {
+        const query: any = {
+          measures: ['sales.last_month'],
+          timeDimensions: [{ dimension: 'fiscal.at', granularity: 'month', dateRange: ['2026-01-01', '2026-03-31'] }],
+        };
+        const names = await api.getQueryCubeNames({ timezone: 'UTC', ...query });
+
+        expect([...names].sort()).toEqual(['fiscal', 'periods', 'sales']);
+        await expectSqlWithin(api, query, names);
+      });
+    }, 60000);
+
+    test('includes the cubes of a rollup join only when it serves the query', async () => {
+      const rollup = (dimensions: string) => `
+      - name: main
+        dimensions: [${dimensions}]
+        measures: [CUBE.total]`;
+      const joined = `
+      - name: joined
+        type: rollup_join
+        dimensions: [CUBE.name, secret.name]
+        measures: [CUBE.total]
+        rollups: [secret.main, CUBE.main]`;
+
+      await withModel(`
+cubes:
+${tableCube('jobs', ['secret'], `    pre_aggregations:${joined}${rollup('CUBE.name, CUBE.secret_id')}`).replace('sql: "{CUBE}.secret_id = {secret}.id"', 'sql: "{CUBE.secret_id} = {secret.id}"').replace(`    measures:
+      - name: count`, `      - name: secret_id
+        sql: secret_id
+        type: number
+    measures:
+      - name: count`)}
+${tableCube('secret', [], `    pre_aggregations:${rollup('CUBE.id, CUBE.name')}`)}
+`, async (api) => {
+        const names = async (query: any) => [...await api.getQueryCubeNames({ timezone: 'UTC', ...query })].sort();
+
+        expect(await names({ measures: ['jobs.count'] })).toEqual(['jobs']);
+
+        for (const query of [
+          { measures: ['jobs.total'], dimensions: ['jobs.name'] },
+          { measures: ['jobs.total'], dimensions: ['jobs.name', 'secret.name'] },
+        ]) {
+          // The first query doesn't mention `secret`, but its rollup is read
+          expect(await names(query)).toEqual(['jobs', 'secret']);
+          await expectSqlWithin(api, query, ['jobs', 'secret']);
+        }
+      });
+    }, 60000);
+
+    test.each(PLANNERS)('includes both sides of a rollup join across data sources ($planner)', async ({ native }) => {
+      const cube = (name: string, joins: string[], rest: string) => tableCube(name, joins, rest)
+        .replace('sql: "{CUBE}.secret_id = {secret}.id"', 'sql: "{CUBE.secret_id} = {secret.id}"')
+        .replace('    measures:\n      - name: count', `      - name: secret_id
+        sql: secret_id
+        type: number
+    measures:
+      - name: count`);
+
+      await withPlanner(native, () => withModel(`
+cubes:
+${cube('jobs', ['secret'], `    pre_aggregations:
+      - name: joined
+        type: rollup_join
+        external: true
+        dimensions: [CUBE.name, secret.name]
+        measures: [CUBE.total]
+        rollups: [secret.main, CUBE.main]
+      - name: main
+        external: true
+        dimensions: [CUBE.name, CUBE.secret_id]
+        measures: [CUBE.total]`)}
+${cube('secret', [], `    data_source: other
+    pre_aggregations:
+      - name: main
+        external: true
+        dimensions: [CUBE.id, CUBE.name]`)}
+`, async (api) => {
+        const query: any = { timezone: 'UTC', measures: ['jobs.total'], dimensions: ['jobs.name', 'secret.name'] };
+        const names = await api.getQueryCubeNames(query);
+
+        expect([...names].sort()).toEqual(['jobs', 'secret']);
+        await expectSqlWithin(api, query, names);
+
+        // No rollup serves this one, so neither can be built
+        const unserved: any = { timezone: 'UTC', measures: ['jobs.count'], dimensions: ['secret.name'] };
+        await expect(api.getSql(unserved)).rejects.toThrow('To join across data sources');
+        await expect(api.getQueryCubeNames(unserved)).rejects.toThrow('To join across data sources');
+      }));
+    }, 60000);
+
+    test.each(PLANNERS)('works for a query that only a rollup can answer ($planner)', async ({ native }) => {
+      // SQLite can't bin dates, Cube Store can
+      await withPlanner(native, () => withModel(`
+cubes:
+${tableCube('jobs', ['secret'], `    pre_aggregations:
+      - name: main
+        external: true
+        dimensions: [secret.name]
+        measures: [CUBE.count]
+        time_dimension: CUBE.at
+        granularity: day`).replace('    measures:\n', `      - name: at
+        sql: at
+        type: time
+        granularities:
+          - name: fortnight
+            interval: 2 weeks
+            origin: '2026-01-05'
+    measures:
+`)}
+${tableCube('secret', [])}
+`, async (api) => {
+        const query: any = {
+          timezone: 'UTC',
+          measures: ['jobs.count'],
+          dimensions: ['secret.name'],
+          timeDimensions: [{ dimension: 'jobs.at', granularity: 'fortnight' }],
+        };
+
+        expect((await api.getSql(query)).sql[0]).toContain('jobs_main');
+        expect([...await api.getQueryCubeNames(query)].sort()).toEqual(['jobs', 'secret']);
+        // Not without the rollup. Tesseract plans the joins before it renders anything.
+        const unserved = { ...query, measures: ['jobs.total'] };
+        await expect(api.getSql(unserved)).rejects.toThrow('Date bin function');
+        if (native === 'false') {
+          await expect(api.getQueryCubeNames(unserved)).rejects.toThrow('Date bin function');
+        }
+      }, 'sqlite'));
+    }, 60000);
+
+    test.each(PLANNERS)('leaves out the other cubes of a rollup, whatever was planned before ($planner)', async ({ native }) => {
+      await withPlanner(native, () => withModel(`
+cubes:
+${tableCube('jobs', ['secret'], `    pre_aggregations:
+      - name: wide
+        dimensions: [CUBE.name, secret.name]
+        measures: [CUBE.total]`)}
+${tableCube('secret', [])}
+`, async (api) => {
+        const query = (rowLimit: number): any => ({ timezone: 'UTC', measures: ['jobs.total'], dimensions: ['jobs.name'], rowLimit });
+
+        expect(await api.getQueryCubeNames(query(1))).toEqual(['jobs']);
+        await api.getSql(query(2));
+        expect(await api.getQueryCubeNames(query(2))).toEqual(['jobs']);
+      }));
+    }, 60000);
+
+    test('includes every table of random queries over random cyclic join graphs', async () => {
+      // A fixed seed (mulberry32), so a failure can be repeated
+      let state = 20261222;
+      const random = (below: number) => {
+        state = (state + 0x6D2B79F5) | 0; // eslint-disable-line no-bitwise
+        let t = Math.imul(state ^ (state >>> 15), 1 | state); // eslint-disable-line no-bitwise
+        t ^= t + Math.imul(t ^ (t >>> 7), 61 | t); // eslint-disable-line no-bitwise
+
+        return ((t ^ (t >>> 14)) >>> 0) % below; // eslint-disable-line no-bitwise
+      };
+      const cubes = ['a', 'b', 'c', 'd', 'e', 'f'].map(letter => `cube_${letter}`);
+      const pick = () => cubes[random(cubes.length)];
+      const planned: string[][] = [];
+
+      for (let modelIndex = 0; modelIndex < 4; modelIndex++) {
+        const joinsOf = (cube: string) => [...new Set([pick(), pick()])].filter(to => to !== cube);
+        const content = `cubes:\n${cubes.map(cube => tableCube(cube, joinsOf(cube))).join('')}`;
+
+        await withPlanner(PLANNERS[modelIndex % 2].native, () => withModel(content, async (api) => {
+          for (let i = 0; i < 25; i++) {
+            const query: any = {
+              measures: [...new Set([pick(), pick()].slice(random(2)))].map(cube => `${cube}.count`),
+              dimensions: [...new Set([pick(), pick()].slice(random(2)))].map(cube => `${cube}.name`),
+              ...(random(2) ? { filters: [{ member: `${pick()}.name`, operator: 'set' }] } : {}),
+            };
+
+            // The planners cache joins between queries, which must not hide them
+            if (random(2)) {
+              await api.getSql({ timezone: 'UTC', ...query }).catch((): void => undefined);
+            }
+
+            const names = await api.getQueryCubeNames({ timezone: 'UTC', ...query }).catch((): null => null);
+
+            if (names) {
+              planned.push(names);
+              await expectSqlWithin(api, query, names);
+            } else {
+              // Without a join path the query must not run either
+              await expect(api.getSql({ timezone: 'UTC', ...query })).rejects.toThrow();
+            }
+          }
+        }));
+      }
+
+      expect(planned.length).toBeGreaterThan(50);
+    }, 60000);
+
+    test('the metadata counts for each member the cubes that a query on it touches', async () => {
+      const { members } = await (compilerApi as any).cubeAccessIndex(await compilerApi.getCompilers());
+      const counted: Record<string, string[]> = {};
+      const touched: Record<string, string[]> = {};
+
+      for (const { config } of await compilerApi.metaConfig({} as any, {})) {
+        for (const type of ['measures', 'dimensions', 'segments']) {
+          for (const { name } of config[type]) {
+            counted[name] = [...members.get(name)].sort();
+            touched[name] = await cubesOf({ [type]: [name] });
+          }
+        }
+      }
+
+      expect(counted).toEqual(touched);
+      expect(Object.keys(counted).length).toBeGreaterThan(50);
+    });
+
+    test('tells patched measures of one view apart', async () => {
+      const patched = (sourceMeasure: string): any => ({
+        measures: [{
+          expression: { type: 'PatchMeasure', sourceMeasure, replaceAggregationType: null, addFilters: [] },
+          cubeName: 'sales',
+          name: 'patched',
+          expressionName: 'patched',
+          definition: sourceMeasure,
+        }],
+      });
+
+      expect(await cubesOf(patched('sales.count'))).toEqual(['couriers', 'orders', 'regions', 'sales']);
+      expect(await cubesOf(patched('sales.regions_count'))).toEqual(['couriers', 'customers', 'orders', 'regions', 'sales']);
+    });
+
+    test.each(PLANNERS)('a patched measure does not change its source measure ($planner)', async ({ native }) => {
+      const paid = `      - name: paid
+        sql: total
+        type: sum
+        filters:
+          - sql: "{CUBE}.paid"`;
+
+      await withPlanner(native, () => withModel(`
+cubes:
+${tableCube('orders', ['secret'], paid)}
+${tableCube('secret', [])}
+`, async (api) => {
+        const plain: any = { timezone: 'UTC', measures: ['orders.paid'] };
+        const patched: any = {
+          timezone: 'UTC',
+          measures: [{
+            expression: {
+              type: 'PatchMeasure',
+              sourceMeasure: 'orders.paid',
+              replaceAggregationType: null,
+              // eslint-disable-next-line no-template-curly-in-string, no-new-func
+              addFilters: [{ sql: new Function('secret', 'return `${secret.name} > 100`') }],
+            },
+            cubeName: 'orders',
+            name: 'patched',
+            expressionName: 'patched',
+            definition: 'patched-1',
+          }],
+        };
+
+        const names = await api.getQueryCubeNames(plain);
+        expect([...await api.getQueryCubeNames(patched)].sort()).toEqual(['orders', 'secret']);
+
+        const { sql } = await api.getSql(plain, { includeDebugInfo: true });
+        expect(sql[0]).not.toContain('secret');
+        await expectSqlWithin(api, plain, names);
+      }));
+    }, 60000);
+
+    test('reads a member with the security context of the caller', async () => {
+      const query = (manager: boolean) => ({
+        dimensions: ['guarded.label'], contextSymbols: { securityContext: { manager } },
+      });
+
+      expect(await cubesOf(query(false))).toEqual(['guarded']);
+      expect(await cubesOf(query(true))).toEqual(['guarded', 'regions']);
+      expect(await cubesOf(query(false))).toEqual(['guarded']);
+    });
+
+    test('collects the names once across requests, and again for a new model', async () => {
+      const couriers = (name: string) => `
+cubes:
+${plainCube('regions')}
+  - name: couriers
+    sql_table: couriers
+    joins:${join('regions')}
+    dimensions:
+      - name: name
+        sql: "${name}"
+        type: string
+`;
+      let schemaVersion = '1';
+      let content = couriers('{CUBE}.name');
+      const changingApi = createApi(() => [{ fileName: 'model.yml', content }], () => schemaVersion);
+
+      try {
+        const query = (requestId: string): any => ({ dimensions: ['couriers.name'], timezone: 'UTC', requestId });
+        const first = await changingApi.getQueryCubeNames(query('request-1'), 'request-1');
+        expect(first).toEqual(['couriers']);
+        expect(await changingApi.getQueryCubeNames(query('request-2'), 'request-2')).toBe(first);
+
+        content = couriers('{regions.name}');
+        schemaVersion = '2';
+        expect([...await changingApi.getQueryCubeNames(query('request-3'), 'request-3')].sort()).toEqual(['couriers', 'regions']);
+      } finally {
+        changingApi.dispose();
+      }
+    }, 60000);
+  });
+
   describe('metaConfig visibility by access policy', () => {
     const model = `
 cubes:

@@ -28,10 +28,20 @@ import { LRUCache } from 'lru-cache';
 import { NativeInstance } from '@cubejs-backend/native';
 import { disposedProxy, getEnv, memoizeByObject } from '@cubejs-backend/shared';
 import type { SchemaFileRepository } from '@cubejs-backend/shared';
-import { NormalizedQuery, MemberExpression } from '@cubejs-backend/api-gateway';
+import { CheckCubeAccessFn, NormalizedQuery, MemberExpression, checkOnNewestModel, refusedCubeNames } from '@cubejs-backend/api-gateway';
 import { DriverCapabilities } from '@cubejs-backend/base-driver';
 import { DbTypeInternalFn, DialectClassFn, LoggerFn } from './types';
+import { CubeAccessIndex, cubesNamedIn, MetaAccessFilter, preAggregationCubeNames } from './cubeAccess';
+import {
+  collectQueryCubeNames, haveRollupJoin, matchedRollupJoinCubes, NO_PRE_AGGREGATION, readCubeNames, recordJoins,
+} from './queryCubeNames';
 import { getSharedCompilerCaches, SHARED_COMPILER_CACHES_MAX } from './SharedCompilerCaches';
+
+/** How long the access index is built before other work gets its turn. */
+const INDEX_SLICE_MS = 20;
+
+/** The sets of refused cubes per model for which the metadata is kept: one per combination of rights in use. */
+const META_ACCESS_FILTERS_MAX = 16;
 
 type Context = any;
 
@@ -44,6 +54,8 @@ export interface CompilerApiOptions {
   localRefreshKey?: boolean;
   schemaVersion?: () => string | object | Promise<string | object>;
   contextToGroups?: (context: Context) => string[] | Promise<string[]>;
+  /** Leaves the cubes a caller may not use out of the metadata */
+  checkCubeAccess?: CheckCubeAccessFn;
   compileContext?: any;
   allowJsDuplicatePropsInSchema?: boolean;
   sqlCache?: boolean;
@@ -193,6 +205,9 @@ export class CompilerApi {
    * factory or, after eviction, with the disposed proxy.
    */
   private readonly queryFactories = new WeakMap<Compilers, QueryFactory>();
+
+  /** The version the repository gave with the files of each compiled model. */
+  private readonly modelVersions = new WeakMap<Compilers, string | undefined>();
 
   protected memberCount: number = 0;
 
@@ -347,6 +362,50 @@ export class CompilerApi {
   }
 
   /**
+   * This api on the model it serves now, for steps that have to agree on one: another model may
+   * take its place between two of them. With the version of that model's files.
+   */
+  public async pinModel(options: { requestId?: string } = {}): Promise<{
+    compilerApi: CompilerApi,
+    modelVersion?: string,
+    waitForNewerModel: (timeoutMs: number) => Promise<boolean>,
+  }> {
+    const compilers = await this.getCompilers(options);
+    const compilerApi: CompilerApi = Object.create(this, { getCompilers: { value: async () => compilers } });
+    return {
+      compilerApi,
+      modelVersion: this.modelVersions.get(compilers),
+      waitForNewerModel: (timeoutMs) => this.waitForNewerModel(compilers, timeoutMs),
+    };
+  }
+
+  /**
+   * Waits until a newer model than `compilers` serves, if one is being compiled. False when there
+   * is none, it doesn't compile or takes longer than `timeoutMs`.
+   */
+  protected async waitForNewerModel(compilers: Compilers, timeoutMs: number): Promise<boolean> {
+    const finishCompile = async () => {
+      // Also starts the compile when the version changed since `compilers` was taken
+      if (await this.getCompilers() === compilers) {
+        await this.pendingCompilers;
+      }
+    };
+
+    if (timeoutMs > 0) {
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<void>(resolve => {
+        timer = setTimeout(resolve, timeoutMs);
+      });
+
+      // A failed compile is logged where it runs
+      await Promise.race([finishCompile().catch((): void => undefined), timeout]);
+      clearTimeout(timer);
+    }
+
+    return this.compilersReady && await this.compilers !== compilers;
+  }
+
+  /**
    * Compiles `compilerVersion` next to the served model and swaps it in once it succeeds.
    * Requests keep the served model meanwhile, and keep it if the compile fails: a broken
    * version never replaces a working one. One compile runs at a time; a version that
@@ -456,7 +515,13 @@ export class CompilerApi {
         requestId
       });
 
-      const compilers = await compile(this.repository, {
+      const versioned = this.options.checkCubeAccess && await this.repository.versionedDataSchemaFiles?.();
+      const repository = versioned ? {
+        localPath: () => this.repository.localPath(),
+        dataSchemaFiles: async () => versioned.files,
+      } : this.repository;
+
+      const compilers = await compile(repository, {
         allowNodeRequire: this.allowNodeRequire,
         compileContext: this.compileContext,
         allowJsDuplicatePropsInSchema: this.allowJsDuplicatePropsInSchema,
@@ -468,6 +533,7 @@ export class CompilerApi {
         compiledYamlCache: this.compiledYamlCache,
       });
       this.queryFactories.set(compilers, await this.createQueryFactory(compilers));
+      this.modelVersions.set(compilers, versioned?.version);
       // A compile that a newer version superseded, or that finished on an
       // evicted instance, no longer describes what this entry holds. A background
       // compile is activated by its caller, once it swaps the model in.
@@ -526,8 +592,11 @@ export class CompilerApi {
     return { sqlGenerator, compilers };
   }
 
-  protected async createSqlGenerator(compilers: Compilers, query: NormalizedQuery): Promise<any> {
-    const plan = this.planQuery(compilers, query);
+  protected async createSqlGenerator(
+    compilers: Compilers,
+    query: NormalizedQuery,
+    plan = this.planQuery(compilers, query)
+  ): Promise<any> {
     const dataSource = plan.dataSource ?? 'default';
     const dbType = await this.getDbType(dataSource);
     const sqlGenerator = await this.createQueryByDataSource(compilers, { ...query, plan }, dataSource, dbType);
@@ -625,6 +694,186 @@ export class CompilerApi {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { requestId: queryRequestId, ...keyQuery } = query;
     return compilers.compilerCache.getQueryCache({ query: keyQuery }).cache(['memberNames'], getMemberNames);
+  }
+
+  /**
+   * The cubes and views the query touches, for deciding who may run it. Collected while planning
+   * the query and kept across requests, like `getQueryMemberNames`: per compiled model,
+   * and per security context when `query` carries one in `contextSymbols`.
+   */
+  public async getQueryCubeNames(query: NormalizedQuery, requestId?: string): Promise<string[]> {
+    const compilers = await this.getCompilers({ requestId: requestId ?? query.requestId });
+    const getCubeNames = () => this.collectCubeNames(compilers, query);
+
+    if (!this.sqlCache) {
+      return getCubeNames();
+    }
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { requestId: queryRequestId, ...keyQuery } = query;
+    return compilers.compilerCache.getQueryCache({ query: keyQuery }).cache(['cubeNames'], getCubeNames);
+  }
+
+  protected async collectCubeNames(compilers: Compilers, query: NormalizedQuery): Promise<string[]> {
+    // Planned with its rollups, as only those allow a query across data sources. Its members are
+    // read from the planner, which doesn't fail on what the dialect can't render.
+    const planner = this.createQuery(compilers, undefined, QueryPlanner, query);
+    const plan = compilers.compiler.withQuery(planner, () => planner.plan());
+    const withoutRollups = await this.createSqlGenerator(compilers, { ...query, preAggregationId: NO_PRE_AGGREGATION } as NormalizedQuery, plan);
+    let joins: ReturnType<typeof recordJoins>;
+
+    try {
+      joins = compilers.compiler.withQuery(withoutRollups, () => recordJoins(withoutRollups));
+    } catch (e) {
+      // A rollup may answer what the database can't, and then only the rollup is read
+      const served = await this.createSqlGenerator(compilers, query, plan);
+      try {
+        joins = compilers.compiler.withQuery(served, () => served.joinGraph.recordJoins(() => served.buildSqlAndParams()));
+      } catch {
+        throw e;
+      }
+    }
+
+    const cubeNames = compilers.compiler.withQuery(planner, () => collectQueryCubeNames(planner, joins));
+
+    if (!haveRollupJoin(compilers.cubeEvaluator, cubeNames)) {
+      return cubeNames;
+    }
+
+    const sqlGenerator = await this.createSqlGenerator(compilers, query, plan);
+    const joined = compilers.compiler.withQuery(sqlGenerator, () => matchedRollupJoinCubes(sqlGenerator));
+    return [...new Set([...cubeNames, ...joined])];
+  }
+
+  /**
+   * The cubes that queries touch, for the metadata to offer what queries allow. Kept per compiled
+   * model, as it doesn't depend on the caller, and built only once somebody is refused a cube.
+   */
+  protected async cubeAccessIndex(compilers: Compilers): Promise<CubeAccessIndex> {
+    return compilers.compilerCache.cache(['cubeAccessIndex'], () => this.buildCubeAccessIndex(compilers));
+  }
+
+  protected async buildCubeAccessIndex(compilers: Compilers): Promise<CubeAccessIndex> {
+    // `any`: the evaluator is loosely typed
+    const cubeEvaluator: any = compilers.cubeEvaluator;
+    const query = await this.createQueryByDataSource(compilers, {});
+    const read = (path: string) => compilers.compiler.withQuery(query, () => readCubeNames(query, path));
+    const cubes = new Map<string, string[]>();
+    const members = new Map<string, string[]>();
+    // Cubes before the views that include them
+    const names: string[] = [...cubeEvaluator.cubeNames()]
+      .sort((a, b) => Number(!!cubeEvaluator.cubeFromPath(a).isView) - Number(!!cubeEvaluator.cubeFromPath(b).isView));
+
+    // Planning a member takes milliseconds, and a large model has thousands of them
+    let sliceEnd = Date.now() + INDEX_SLICE_MS;
+    const letOthersRun = async () => {
+      if (Date.now() >= sliceEnd) {
+        await new Promise(resolve => {
+          setImmediate(resolve);
+        });
+        sliceEnd = Date.now() + INDEX_SLICE_MS;
+      }
+    };
+
+    for (const cubeName of names) {
+      const cube = cubeEvaluator.cubeFromPath(cubeName);
+      cubes.set(cubeName, read(cubeName).cubeNames);
+
+      for (const type of ['measures', 'dimensions', 'segments']) {
+        for (const member of Object.keys(cube[type] || {})) {
+          const path = `${cubeName}.${member}`;
+          await letOthersRun();
+
+          try {
+            const { cubeNames, needsPlan } = read(path);
+            let more: string[] = [];
+
+            if (cube.isView) {
+              const included = cube.includedMembers?.find((m: ViewIncludedMember) => m.type === type && m.name === member);
+              more = members.get(included?.memberPath) || [];
+            } else if (needsPlan) {
+              more = await this.collectCubeNames(compilers, { [type]: [path], timezone: 'UTC' } as any)
+                // Not every member can be queried alone
+                .catch(() => cubesNamedIn(cube[type][member], names));
+            }
+            members.set(path, [...new Set([...cubeNames, ...more])]);
+          } catch (e: any) {
+            // As if it touched every cube, which hides it from whoever is refused any
+            members.set(path, names);
+            this.logger('Cube Access Index Error', { member: path, error: e.stack || e.message || e.toString() });
+          }
+        }
+      }
+    }
+
+    const infos = new Map(compilers.cubeEvaluator.preAggregations({}).map(info => [info.id, info]));
+    return {
+      cubes,
+      members,
+      preAggregations: new Map([...infos].map(([id, info]) => [id, preAggregationCubeNames(
+        info, infos, { cubes, members }, cube => cubeEvaluator.cubeFromPath(cube).refreshKey
+      )])),
+    };
+  }
+
+  public async getCubeNames(): Promise<string[]> {
+    return (await this.getCompilers()).cubeEvaluator.cubeNames();
+  }
+
+  /** The cubes that the `checkCubeAccess` option refuses the caller, asked in one call for all of the model. */
+  protected async refusedCubes(compilers: Compilers, context: Context): Promise<string[]> {
+    const { checkCubeAccess } = this.options;
+    if (!checkCubeAccess) {
+      return [];
+    }
+    const cubeNames = compilers.cubeEvaluator.cubeNames();
+    return refusedCubeNames(
+      await checkCubeAccess([...cubeNames], context, {
+        sqlApi: context?.sqlApi === true,
+        modelVersion: this.modelVersions.get(compilers),
+      }),
+      cubeNames
+    );
+  }
+
+  /** The model to answer with, and what the caller may see of it. */
+  protected async compilersWithAccess(
+    context: Context,
+    options?: { requestId?: string }
+  ): Promise<{ compilers: Compilers, access: Awaited<ReturnType<CompilerApi['metaAccess']>> }> {
+    return checkOnNewestModel(
+      context,
+      async () => {
+        const compilers = await this.getCompilers(options);
+        return [{ compilers, waitForNewerModel: (timeoutMs) => this.waitForNewerModel(compilers, timeoutMs) }];
+      },
+      async ([{ compilers }]) => ({ compilers, access: await this.metaAccess(compilers, context) })
+    );
+  }
+
+  /** Null when the caller is refused nothing. */
+  protected async metaAccess(
+    compilers: Compilers,
+    context: Context
+  ): Promise<{ filter: MetaAccessFilter, refused: string[] } | null> {
+    const refused = await this.refusedCubes(compilers, context);
+    if (!refused.length) {
+      return null;
+    }
+
+    const index = await this.cubeAccessIndex(compilers);
+    const filters: LRUCache<string, MetaAccessFilter> = compilers.compilerCache.cache(
+      ['metaAccessFilters'], () => new LRUCache({ max: META_ACCESS_FILTERS_MAX })
+    );
+    const key = JSON.stringify(refused);
+    const filter = filters.get(key) || new MetaAccessFilter(refused, index);
+    filters.set(key, filter);
+    return { refused, filter };
+  }
+
+  /** The cubes that each of these pre-aggregations reads, undefined for one the model doesn't have. */
+  public async getPreAggregationCubeNames(ids: string[]): Promise<(string[] | undefined)[]> {
+    const { preAggregations } = await this.cubeAccessIndex(await this.getCompilers());
+    return ids.map(id => preAggregations.get(id));
   }
 
   protected async getGroupsFromContext(context: Context): Promise<Set<string>> {
@@ -1610,10 +1859,19 @@ export class CompilerApi {
 
   public async metaConfig(
     requestContext: Context,
-    options: { includeCompilerId?: boolean; includeViewGroups?: boolean; skipVisibilityPatch?: boolean; requestId?: string } = {}
+    options: {
+      includeCompilerId?: boolean;
+      includeViewGroups?: boolean;
+      skipVisibilityPatch?: boolean;
+      // For a query that passed the check, to not ask the option again
+      skipAccessCheck?: boolean;
+      requestId?: string;
+    } = {}
   ): Promise<any> {
-    const { includeCompilerId, includeViewGroups, skipVisibilityPatch, ...restOptions } = options;
-    const compilers = await this.getCompilers(restOptions);
+    const { includeCompilerId, includeViewGroups, skipVisibilityPatch, skipAccessCheck, ...restOptions } = options;
+    const { compilers, access } = skipVisibilityPatch || skipAccessCheck
+      ? { compilers: await this.getCompilers(restOptions), access: null }
+      : await this.compilersWithAccess(requestContext, restOptions);
     const { cubes } = compilers.metaTransformer;
 
     if (skipVisibilityPatch) {
@@ -1632,33 +1890,44 @@ export class CompilerApi {
       requestContext,
       cubes
     );
+    const visibleCubes = access ? access.filter.cubes(patchedCubes) : patchedCubes;
     if (includeCompilerId || includeViewGroups) {
+      const maskHash = access ? this.mixInRefusedCubes(visibilityMaskHash, access.refused) : visibilityMaskHash;
       const result: any = {
-        cubes: patchedCubes,
-        compilerId: visibilityMaskHash ? this.mixInVisibilityMaskHash(compilers.compilerId, visibilityMaskHash) : compilers.compilerId,
+        cubes: visibleCubes,
+        compilerId: maskHash ? this.mixInVisibilityMaskHash(compilers.compilerId, maskHash) : compilers.compilerId,
       };
       if (includeViewGroups) {
-        result.viewGroups = compilers.metaTransformer.viewGroups;
+        const { viewGroups } = compilers.metaTransformer;
+        result.viewGroups = access ? access.filter.viewGroups(viewGroups) : viewGroups;
       }
       return result;
     }
-    return patchedCubes;
+    return visibleCubes;
+  }
+
+  /** The SQL API and GraphQL keep plans and schemas per compiler id, so refusals must tell it apart */
+  protected mixInRefusedCubes(visibilityMaskHash: string | null, refused: string[]): string {
+    return crypto.createHash('sha256').update(JSON.stringify([visibilityMaskHash, refused])).digest('hex');
   }
 
   public async metaConfigExtended(
     requestContext: Context,
     options?: { requestId?: string }
   ): Promise<{ metaConfig: any; cubeDefinitions: Record<string, CubeDefinition> }> {
-    const compilers = await this.getCompilers(options);
+    const { compilers, access } = await this.compilersWithAccess(requestContext, options);
     const { cubes: patchedCubes } = await this.patchVisibilityByAccessPolicy(
       compilers,
       requestContext,
       compilers.metaTransformer?.cubes
     );
-    return {
-      metaConfig: patchedCubes,
-      cubeDefinitions: compilers.metaTransformer?.cubeEvaluator?.cubeDefinitions,
-    };
+    const cubeDefinitions = compilers.metaTransformer?.cubeEvaluator?.cubeDefinitions;
+    if (!access) {
+      return { metaConfig: patchedCubes, cubeDefinitions };
+    }
+
+    const metaConfig = access.filter.cubes(patchedCubes);
+    return { metaConfig, cubeDefinitions: access.filter.definitions(cubeDefinitions, metaConfig) };
   }
 
   public async compilerId(options: { requestId?: string } = {}): Promise<string> {

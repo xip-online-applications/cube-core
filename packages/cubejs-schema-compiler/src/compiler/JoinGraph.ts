@@ -49,6 +49,9 @@ export class JoinGraph implements CompilerInterface {
 
   private graph: Graph | null;
 
+  // Set while recordJoins() runs
+  private recordedJoins: Set<FinishedJoinTree> | null = null;
+
   private cachedConnectedComponents: Record<string, number> | null;
 
   // Cube names by the name their SQL alias renders under
@@ -298,7 +301,33 @@ export class JoinGraph implements CompilerInterface {
     }, {} as Record<string, 1>);
   }
 
+  /**
+   * The joins the graph is asked for while `plan` runs, whichever planner asks. `plan` is
+   * synchronous, so no other query can get in between.
+   */
+  public recordJoins(plan: () => void): FinishedJoinTree[] {
+    const outer = this.recordedJoins;
+    const recorded = new Set<FinishedJoinTree>();
+    this.recordedJoins = recorded;
+
+    try {
+      plan();
+    } finally {
+      this.recordedJoins = outer;
+    }
+
+    return [...recorded];
+  }
+
   public buildJoin(cubesToJoin: JoinHints): FinishedJoinTree | null {
+    const join = this.findOrBuildJoin(cubesToJoin);
+    if (join) {
+      this.recordedJoins?.add(join);
+    }
+    return join;
+  }
+
+  private findOrBuildJoin(cubesToJoin: JoinHints): FinishedJoinTree | null {
     if (!cubesToJoin.length) {
       return null;
     }

@@ -714,7 +714,10 @@ export function makeSchema(metaConfig: any): GraphQLSchema {
               context: req.context,
               res: async (message) => {
                 if (message.error) {
-                  reject(new Error(message.error));
+                  // GraphQL takes the extensions of an error over into its response
+                  reject(Object.assign(
+                    new Error(message.error), message.code ? { extensions: { code: message.code } } : {}
+                  ));
                 }
                 if (message.isWrapper) {
                   // TODO: Avoid JSON-encode-decode here

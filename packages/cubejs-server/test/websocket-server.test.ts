@@ -431,6 +431,110 @@ describe('WebSocketServer error containment', () => {
   });
 });
 
+describe('WebSocketServer ticks', () => {
+  const INTERVAL = 30;
+
+  let httpServer: http.Server;
+  let wsServer: WebSocketServer;
+  let gateway: any;
+  let logger: jest.Mock;
+  // Of the loads per connection: when they started, and how many run
+  let loads: Record<string, { starts: number, running: number, most: number }>;
+  let slow: ReturnType<typeof deferred>;
+
+  beforeEach(async () => {
+    loads = {};
+    slow = deferred();
+    logger = jest.fn();
+    gateway = {
+      contextByReq: jest.fn(async () => ({ requestId: 'test-req' })),
+      log: jest.fn(),
+      handleError: jest.fn(),
+      subscribe: jest.fn(async ({ connectionId }) => {
+        loads[connectionId] ??= { starts: 0, running: 0, most: 0 };
+        const load = loads[connectionId];
+        load.starts += 1;
+        load.running += 1;
+        load.most = Math.max(load.most, load.running);
+
+        try {
+          if (connectionId === 'waiting') {
+            await slow.promise;
+          } else if (connectionId === 'failing') {
+            throw new Error('load failed');
+          }
+        } finally {
+          load.running -= 1;
+        }
+      }),
+    };
+
+    const store = new LocalSubscriptionStore();
+
+    for (const connectionId of ['waiting', 'failing', 'fast']) {
+      store.connect(connectionId);
+      await store.setAuthContext(connectionId, { securityContext: { tenantId: connectionId } });
+      store.subscribe(connectionId, '1', { message: { method: 'subscribe', messageId: '1', params: { query: {} } }, state: undefined });
+    }
+
+    const serverCore: any = {
+      logger,
+      initSubscriptionServer: (sendMessage: WebSocketSendMessageFn) => new SubscriptionServer(
+        gateway,
+        sendMessage,
+        store,
+        async () => ({ accepted: true }),
+        { on: jest.fn(), emit: jest.fn().mockReturnValue(true) },
+      ),
+    };
+    httpServer = http.createServer();
+    wsServer = new WebSocketServer(serverCore, { processSubscriptionsInterval: INTERVAL });
+    wsServer.initServer(httpServer);
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  });
+
+  afterEach(async () => {
+    slow.resolve();
+    await wsServer.close();
+    await new Promise((resolve) => httpServer.close(resolve));
+  });
+
+  test('a waiting subscription holds up neither the others nor itself', async () => {
+    await waitFor(() => loads.fast?.starts >= 5 && loads.failing?.starts >= 5);
+    expect(loads.waiting).toEqual({ starts: 1, running: 1, most: 1 });
+
+    slow.resolve();
+    await waitFor(() => loads.waiting.starts >= 3);
+    expect(loads.waiting.most).toBe(1);
+    expect(loads.fast.most).toBe(1);
+  });
+
+  test('close waits for the loads that a tick started, and starts no more', async () => {
+    await waitFor(() => loads.fast?.starts >= 2);
+    let closed = false;
+    const closing = wsServer.close().then(() => {
+      closed = true;
+    });
+    await sleep(INTERVAL * 3);
+    const { starts } = loads.fast;
+    expect(closed).toBe(false);
+
+    await sleep(INTERVAL * 3);
+    expect(loads.fast.starts).toBe(starts);
+    slow.resolve();
+    await closing;
+    expect(loads.waiting.running).toBe(0);
+  });
+
+  test('a tick that fails is logged, and the next one runs', async () => {
+    const { subscriptionServer } = wsServer as any;
+    const spy = jest.spyOn(subscriptionServer, 'processSubscriptions').mockRejectedValue(new Error('tick failed'));
+    await waitFor(() => spy.mock.calls.length >= 2);
+
+    expect(logger).toHaveBeenCalledWith('WebSocket Server Interval Error', { error: expect.stringContaining('tick failed') });
+  });
+});
+
 describe('WebSocketServer with SubscriptionServer', () => {
   let httpServer: http.Server;
   let wsServer: WebSocketServer;
