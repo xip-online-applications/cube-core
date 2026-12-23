@@ -384,7 +384,7 @@ export class CompilerApi {
    * is none, it doesn't compile or takes longer than `timeoutMs`.
    */
   protected async waitForNewerModel(compilers: Compilers, timeoutMs: number): Promise<boolean> {
-    const compile = async () => {
+    const finishCompile = async () => {
       // Also starts the compile when the version changed since `compilers` was taken
       if (await this.getCompilers() === compilers) {
         await this.pendingCompilers;
@@ -398,7 +398,7 @@ export class CompilerApi {
       });
 
       // A failed compile is logged where it runs
-      await Promise.race([compile().catch((): void => undefined), timeout]);
+      await Promise.race([finishCompile().catch((): void => undefined), timeout]);
       clearTimeout(timer);
     }
 
