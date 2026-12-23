@@ -142,6 +142,9 @@ import {
 /** The compiler api on one compiled model. */
 type PinnedModel = { compilerApi: any, modelVersion?: string, waitForNewerModel: (timeoutMs: number) => Promise<boolean> };
 
+/** What the option is asked about. `isPlannedSql`: the cubes and the version are those of a marker. */
+type AskedCubes = ModelCubes & { isPlannedSql?: boolean };
+
 /**
  * What `checkCubeAccess` allowed a request: all of its cubes, the same per version of the model,
  * and the api on the model that was checked, which the request has to go on with.
@@ -2245,8 +2248,10 @@ class ApiGateway {
         throw await this.errorWithoutCubeNames(e, normalizedQuery, context, compilerApi);
       }
     }));
-    const models = mergeModelCubes([{ cubes: cubeNames.flat(), modelVersion }, ...markedCubes]);
-    await this.assertCubesAllowed(models, context);
+    const queried = { cubes: cubeNames.flat(), modelVersion };
+    const planned = mergeModelCubes(markedCubes).map(model => ({ ...model, isPlannedSql: true }));
+    await this.assertCubesAllowed([queried, ...planned], context);
+    const models = mergeModelCubes([queried, ...markedCubes]);
     return { compilerApi, models, cubes: new Set(models.flatMap(({ cubes }) => cubes)) };
   }
 
@@ -2278,12 +2283,13 @@ class ApiGateway {
 
   /** Asks the option about `cubes`. Without the option, nothing is refused. */
   private async cubeAccessRefusal(
-    { cubes, modelVersion }: ModelCubes,
+    { cubes, modelVersion, isPlannedSql }: AskedCubes,
     context: RequestContext,
     sqlApi: boolean = context.sqlApi === true
   ): Promise<CubeAccessRefusal | null> {
     const { checkCubeAccess } = this.options;
-    const refusal = checkCubeAccess ? await checkCubeAccess([...new Set(cubes)], context, { sqlApi, modelVersion }) : null;
+    const options = { sqlApi, modelVersion, ...(isPlannedSql ? { isPlannedSql } : {}) };
+    const refusal = checkCubeAccess ? await checkCubeAccess([...new Set(cubes)], context, options) : null;
     // A forgotten return value must not grant access
     if (!refusal && refusal !== null) {
       throw new Error(`checkCubeAccess must return a refusal or null, but it returned ${refusal}`);
@@ -2302,7 +2308,7 @@ class ApiGateway {
   }
 
   /** Throws a 403 with the message and the code of the option when it refuses any of the cubes. */
-  private async assertCubesAllowed(models: ModelCubes[], context: RequestContext, sqlApi?: boolean): Promise<void> {
+  private async assertCubesAllowed(models: AskedCubes[], context: RequestContext, sqlApi?: boolean): Promise<void> {
     const answers = await Promise.allSettled(models.map(model => this.cubeAccessRefusal(model, context, sqlApi)));
 
     // A refusal for one version stands, also when there is no answer for another

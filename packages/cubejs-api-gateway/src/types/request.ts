@@ -75,17 +75,28 @@ type QueryRewriteFn =
 
 type CubeAccessRefusal = { cubes: string[]; code: string; message: string };
 
+type CheckCubeAccessOptions = {
+  /** The Postgres connection or /v1/cubesql. */
+  sqlApi: boolean;
+  /** Of the compiled model `cubes` were collected from, as the repository gave it with the files. */
+  modelVersion?: string;
+  /**
+   * Set when `modelVersion` is the one that SQL was planned with before this question, which may be
+   * the running one as well. "Continue wait" doesn't help then: the SQL keeps its version.
+   * Also while a query is planned that takes in such SQL, as a join with a subquery does.
+   */
+  isPlannedSql?: boolean;
+};
+
 /**
  * All of `cubes` the caller may not use, or null. `cubes` holds every cube a request touches, and
  * for metadata every cube and view of the model: the refused ones are left out of it.
- * `sqlApi`: the Postgres connection or /v1/cubesql. The client gets `message` and `code`,
- * the refused cubes are only logged.
- * `modelVersion`: of the compiled model `cubes` were collected from, as the repository gave it with
- * the files. Cubes of several models are asked about in one call per version.
+ * The client gets `message` and `code`, the refused cubes are only logged. Cubes of several models
+ * are asked about in one call per version, and SQL that was planned before in calls of its own.
  * Rejecting with "Continue wait" makes the request wait for a newer model that is being compiled.
  */
 type CheckCubeAccessFn =
-  (cubes: string[], context: RequestContext, options: { sqlApi: boolean; modelVersion?: string }) => Promise<CubeAccessRefusal | null>;
+  (cubes: string[], context: RequestContext, options: CheckCubeAccessOptions) => Promise<CubeAccessRefusal | null>;
 
 /**
  * Function that should provides a logic for extracting security
@@ -283,6 +294,7 @@ export type {
   QueryRewriteFn,
   CubeAccessRefusal,
   CheckCubeAccessFn,
+  CheckCubeAccessOptions,
   SecurityContextExtractorFn,
   ExtendContextFn,
   ResponseResultFn,

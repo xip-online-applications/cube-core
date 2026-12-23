@@ -803,8 +803,10 @@ cubes:
         const { message } = await call(model.gateway, 'sqlApiLoad', {}, { query: QUERY, sqlQuery: [marked, []], apiType: 'sql' });
 
         expect(message).toMatchObject({ error: WAIT });
-        // The second time both, and then there is nothing newer to wait for
-        expect(model.asked().sort()).toEqual(['A', 'A', 'B']);
+        // Each time the query and the SQL, and then there is nothing newer to wait for
+        expect(model.check.mock.calls.map(([, , { modelVersion, isPlannedSql }]) => [modelVersion, isPlannedSql])).toEqual([
+          ['A', undefined], ['A', true], ['B', undefined], ['A', true],
+        ]);
         expect(executeQuery).not.toHaveBeenCalled();
       } finally {
         model.api.dispose();

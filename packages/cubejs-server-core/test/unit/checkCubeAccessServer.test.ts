@@ -196,6 +196,10 @@ describe('checkCubeAccess with a server', () => {
   /** The versions the option was asked about, with the cubes */
   const askedOf = () => check.mock.calls.map(([cubes, , { modelVersion }]: any) => [modelVersion, [...cubes].sort()]);
 
+  /** The same, of the questions about SQL that was planned before */
+  const plannedOf = () => askedOf().filter((_, i) => check.mock.calls[i][2].isPlannedSql === true);
+  const unplannedOf = () => askedOf().filter((_, i) => !('isPlannedSql' in check.mock.calls[i][2]));
+
   const idsOf = (infos: any[]) => infos.map(({ id }) => id);
 
   describe('pre-aggregations', () => {
@@ -477,6 +481,33 @@ describe('checkCubeAccess with a server', () => {
       }
     });
 
+    test.each([
+      ['a changed model', true],
+      ['the same model', false],
+    ])('only SQL that was planned before is called planned, with %s', async (_, isChanged) => {
+      const session = await connect();
+      const old = modelOf({ securityContext: { port: true } });
+
+      try {
+        await session.bind(JOIN);
+        // Planning the join takes in the SQL of the subquery, which was planned just before
+        expect(plannedOf()).toEqual([[old.version, ['secret']]]);
+        expect(unplannedOf()).toContainEqual([old.version, ['orders']]);
+
+        if (isChanged) {
+          models.set('port', { ...old, version: `changed ${old.version}` });
+          await settled({ port: true });
+        }
+        check.mockClear();
+        expect((await session.execute()).error).toBeUndefined();
+
+        expect(plannedOf()).toEqual([[old.version, ['orders', 'secret']]]);
+        expect(unplannedOf()).toEqual([[isChanged ? `changed ${old.version}` : old.version, ['orders']]]);
+      } finally {
+        await session.close();
+      }
+    });
+
     // It is planned anew, so the cube isn't there any more
     test('a cursor follows the access at the time of its first fetch', async () => {
       const client = new Client({ host: '127.0.0.1', port: pgPort, user: 'user', password: 'password', database: 'db' });
@@ -525,6 +556,47 @@ describe('checkCubeAccess with a server', () => {
       ));
       expect((await jobs(body, { tenant: 'one' })).status).toBe(403);
       expect((await jobs({ action: 'get', tokens }, { tenant: 'one' })).status).toBe(403);
+    });
+
+    test('of SQL that /v1/cubesql planned before a change is called planned', async () => {
+      const securityContext = { tenant: 'one' };
+      await settled(securityContext);
+      const old = modelOf({ securityContext });
+      const next = { ...old, version: `changed ${old.version}` };
+      check.mockImplementation(async (cubes) => {
+        // While the first part is planned
+        if (cubes.length < 3 && modelOf({ securityContext }).version === old.version) {
+          models.set('one', next);
+          await settled(securityContext);
+        }
+        return null;
+      });
+      const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/cubejs-api/v1/cubesql`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: jwt.sign(securityContext, 'secret') },
+        body: JSON.stringify({ query: JOIN }),
+      });
+
+      expect(await response.text()).not.toContain('error');
+      expect(plannedOf().map(([version]) => version)).toContain(old.version);
+      // The load of the query itself
+      expect(unplannedOf().pop()).toEqual([next.version, ['orders']]);
+    });
+
+    test('is not called planned for what is not SQL of before', async () => {
+      const query = { measures: ['orders.count'] };
+
+      for (const [method, props] of [
+        ['load', { query }], ['meta', {}], ['metaExtended', {}], ['dryRun', { query }], ['sql', { query }], ['getPreAggregations', {}],
+        ['subscribe', { query, apiType: 'ws', subscribe: async (): Promise<void> => undefined, subscriptionState: async (): Promise<null> => null }],
+        ['sql4sql', { query: 'SELECT MEASURE(count) FROM orders', disablePostProcessing: false }],
+      ] as [string, object][]) {
+        check.mockClear();
+        await call(method, {}, props);
+
+        expect(check).toHaveBeenCalled();
+        check.mock.calls.forEach(([, , options]) => expect(options).not.toHaveProperty('isPlannedSql'));
+      }
     });
 
     test('is not in an answer or a log line', async () => {

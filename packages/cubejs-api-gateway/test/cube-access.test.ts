@@ -545,7 +545,7 @@ describe('checkCubeAccess', () => {
         expect(readCubeMarkers(markCubes('SELECT 1', models))).toEqual({ text: 'SELECT 1', models });
       });
 
-      test('is asked about once per version of the model its parts were planned with', async () => {
+      test('is asked about on its own, also when it was planned with the running model', async () => {
         const checkCubeAccess = jest.fn(async (): Promise<null> => null);
         const old = markCubes('SELECT 1', [{ cubes: ['Foo', 'orders'], modelVersion: 'A' }]);
         const nested = markCubes('SELECT 2', [{ cubes: ['secret'], modelVersion: 'A' }, { cubes: ['orders'], modelVersion: 'B' }]);
@@ -554,8 +554,9 @@ describe('checkCubeAccess', () => {
 
         expect(status).toBeUndefined();
         expect(checkCubeAccess.mock.calls).toEqual([
-          [['Foo', 'orders'], sqlApiContext, { sqlApi: true, modelVersion: 'B' }],
-          [['Foo', 'orders', 'secret'], sqlApiContext, { sqlApi: true, modelVersion: 'A' }],
+          [['Foo'], sqlApiContext, { sqlApi: true, modelVersion: 'B' }],
+          [['Foo', 'orders', 'secret'], sqlApiContext, { sqlApi: true, modelVersion: 'A', isPlannedSql: true }],
+          [['orders'], sqlApiContext, { sqlApi: true, modelVersion: 'B', isPlannedSql: true }],
         ]);
       });
 
