@@ -232,6 +232,29 @@ describe('checkCubeAccess', () => {
     expect(res.body.errors[0]).not.toHaveProperty('extensions');
   });
 
+  test('passes on whatever code and message the option gives, over http and the websocket', async () => {
+    const refusal = { error: "Access can't be checked right now.", code: 'DATASET_ACCESS_UNAVAILABLE' };
+    const { apiGateway, post, expectNothingRan } = await setup({
+      checkCubeAccess: async (cubes) => ({ cubes, code: refusal.code, message: refusal.error }),
+    });
+    const sent: any[] = [];
+    const server = new SubscriptionServer(apiGateway, async (_, message) => {
+      sent.push(message);
+    }, (apiGateway as any).subscriptionStore, async () => ({ accepted: true }), new DefaultEventEmitter());
+
+    const res = await post('load', { query: OPEN_QUERY });
+    await server.processMessage('connection-1', JSON.stringify({ authorization: AUTHORIZATION }));
+    await server.processMessage('connection-1', JSON.stringify({ messageId: '1', method: 'subscribe', params: { query: OPEN_QUERY } }));
+    server.close();
+
+    expect(res.status).toBe(403);
+    expect(res.body).toMatchObject(refusal);
+    expect(sent.filter(({ message }) => message)).toEqual([
+      expect.objectContaining({ messageId: '1', status: 403, message: expect.objectContaining(refusal) }),
+    ]);
+    expectNothingRan();
+  });
+
   test('a websocket subscription follows the access of its caller at every run', async () => {
     let allowed = true;
     const { apiGateway, executeQuery } = await setup({

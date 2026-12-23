@@ -82,7 +82,8 @@ type CheckCubeAccessOptions = {
   modelVersion?: string;
   /**
    * Set when `modelVersion` is the one that SQL was planned with before this question, which may be
-   * the running one as well. "Continue wait" doesn't help then: the SQL keeps its version.
+   * the running one as well. Waiting for a newer model doesn't help then, as the SQL keeps its version.
+   * Waiting for rules of the option's own can, in the option itself or by rejecting with "Continue wait".
    * Also while a query is planned that takes in such SQL, as a join with a subquery does.
    */
   isPlannedSql?: boolean;
