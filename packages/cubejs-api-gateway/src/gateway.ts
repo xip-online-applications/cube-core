@@ -140,7 +140,7 @@ import {
 } from './helpers/transform-meta-extended';
 
 /** The compiler api on one compiled model. */
-type PinnedModel = { compilerApi: any, modelVersion?: string, waitForNewerModel: () => Promise<boolean> };
+type PinnedModel = { compilerApi: any, modelVersion?: string, waitForNewerModel: (timeoutMs: number) => Promise<boolean> };
 
 /**
  * What `checkCubeAccess` allowed a request: all of its cubes, the same per version of the model,
@@ -1723,13 +1723,14 @@ class ApiGateway {
     );
     if (this.options.checkCubeAccess) {
       await checkOnNewestModel(
+        context,
         () => Promise.all(jobContexts.map(async (jobContext) => {
           const model = await this.pinnedModel(await jobContext);
           const selected = await model.compilerApi.preAggregations(preAggregationFilters(selector));
           return { ...model, ids: selected.map(({ id }) => id) };
         })),
         // Of the caller: the security contexts of the jobs are theirs to choose
-        models => this.assertPreAggregationAccess(models, context, selector)
+        (models, unanswered) => this.assertPreAggregationAccess(models, context, selector, unanswered)
       );
     }
 
@@ -1844,11 +1845,12 @@ class ApiGateway {
 
     if (this.options.checkCubeAccess) {
       await checkOnNewestModel(
+        context,
         () => Promise.all(jobs.flatMap(({ job }) => (job ? [job] : [])).map(async (job) => ({
           ...await this.pinnedModel(await jobContext(job.context.securityContext)),
           ids: [job.preagg],
         }))),
-        models => this.assertPreAggregationAccess(models, context)
+        (models, unanswered) => this.assertPreAggregationAccess(models, context, {}, unanswered)
       );
     }
 
@@ -2142,6 +2144,7 @@ class ApiGateway {
     // The check is worth nothing when the SQL comes from another model than the cubes
     const { compilerApi, normalize, queryNormalizationResult, access } = this.options.checkCubeAccess
       ? await checkOnNewestModel(
+        context,
         async () => [await this.withoutCubeNamesInErrors(query, context, () => this.pinnedModel(context))],
         ([model]) => prepare(model.compilerApi, model)
       )
@@ -2322,7 +2325,7 @@ class ApiGateway {
     context: RequestContext
   ): Promise<void> {
     if (this.options.checkCubeAccess) {
-      await checkOnNewestModel(async () => [await this.pinnedModel(context)], async ([model]) => {
+      await checkOnNewestModel(context, async () => [await this.pinnedModel(context)], async ([model]) => {
         const ids = (preAggregations?.length ? preAggregations : await model.compilerApi.preAggregations()).map(({ id }) => id);
         await this.assertPreAggregationAccess([{ ...model, ids }], context, { preAggregations: ids });
       });
@@ -2335,20 +2338,23 @@ class ApiGateway {
    *
    * @param named what the request names. What no model has is refused as well, with the same
    * answer: else the difference would tell a caller which refused ones exist.
+   * @param unanswered gets the models that the option rejected for
    */
-  private async assertPreAggregationAccess(
-    models: (PinnedModel & { ids: string[] })[],
+  private async assertPreAggregationAccess<M extends PinnedModel & { ids: string[] }>(
+    models: M[],
     context: RequestContext,
-    named: Pick<PreAggsSelector, 'preAggregations' | 'cubes'> = {}
+    named: Pick<PreAggsSelector, 'preAggregations' | 'cubes'> = {},
+    unanswered: Set<M> = new Set()
   ): Promise<void> {
     const asked = mergeModelCubes(await Promise.all(models.map(
       async ({ compilerApi, modelVersion }) => ({ cubes: await compilerApi.getCubeNames(), modelVersion })
     )));
     const answers = new Map<string | undefined, { refusal: CubeAccessRefusal | null, refused: Set<string> }>();
-    const unanswered: PromiseRejectedResult[] = [];
+    const errors: unknown[] = [];
     (await Promise.allSettled(asked.map(model => this.cubeAccessRefusal(model, context)))).forEach((answer, i) => {
       if (answer.status === 'rejected') {
-        unanswered.push(answer);
+        errors.push(answer.reason);
+        models.filter(({ modelVersion }) => modelVersion === asked[i].modelVersion).forEach(model => unanswered.add(model));
       } else {
         const { cubes, modelVersion } = asked[i];
         answers.set(modelVersion, { refusal: answer.value, refused: new Set(refusedCubeNames(answer.value, cubes)) });
@@ -2372,8 +2378,8 @@ class ApiGateway {
 
     const refused = results.some(({ allowed }) => !allowed) || named.cubes?.some(isRefused);
     // A refusal in one model stands, also when there is no answer for another
-    if (!refused && unanswered.length) {
-      throw unanswered[0].reason;
+    if (!refused && errors.length) {
+      throw errors[0];
     }
 
     if (
@@ -2397,7 +2403,7 @@ class ApiGateway {
     if (!this.options.checkCubeAccess) {
       return itemsOf();
     }
-    const { compilerApi, refused } = await checkOnNewestModel(async () => [await this.pinnedModel(context)], async ([model]) => {
+    const { compilerApi, refused } = await checkOnNewestModel(context, async () => [await this.pinnedModel(context)], async ([model]) => {
       const cubeNames: string[] = await model.compilerApi.getCubeNames();
       const refusal = await this.cubeAccessRefusal({ cubes: cubeNames, modelVersion: model.modelVersion }, context);
       return { compilerApi: model.compilerApi, refused: new Set(refusedCubeNames(refusal, cubeNames)) };
@@ -2440,7 +2446,7 @@ class ApiGateway {
     if (!result || (result as { error?: unknown }).error) {
       const named = new Set((sql.replace(/'[^']*'/g, ' ').match(/[\p{L}\p{N}_$]+/gu) || []).map(name => name.toLowerCase()));
 
-      await checkOnNewestModel(async () => [await this.pinnedModel(context)], async ([{ compilerApi, modelVersion }]) => {
+      await checkOnNewestModel(context, async () => [await this.pinnedModel(context)], async ([{ compilerApi, modelVersion }]) => {
         const { cubeEvaluator }: { cubeEvaluator: any } = await compilerApi.getCompilers();
         const cubeNames: string[] = cubeEvaluator.cubeNames();
         const cubes = cubeNames.filter(name => named.has(name.toLowerCase()));

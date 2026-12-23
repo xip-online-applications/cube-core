@@ -900,6 +900,49 @@ cubes:
       }
     });
 
+    test('the waits of one request share the 20 seconds', async () => {
+      const model = await createWaiting();
+      const context = contextOf({});
+      const originalSetTimeout = global.setTimeout;
+      const waits: number[] = [];
+      const setTimeoutSpy = jest.spyOn(global, 'setTimeout').mockImplementation(((run: () => void, ms: number) => {
+        if (ms > 1000) {
+          waits.push(ms);
+        }
+        return originalSetTimeout(run, Math.min(ms, 20));
+      }) as any);
+      const now = Date.now();
+      const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(now);
+      const ask = async (method: string) => {
+        const res = jest.fn();
+        await (model.gateway as any)[method]({ query: QUERY, context, res });
+        return res.mock.calls[0][0];
+      };
+
+      try {
+        model.hold();
+        model.replace({ content: B, version: 'B' });
+        expect(await ask('meta')).toMatchObject({ error: WAIT });
+        nowSpy.mockReturnValue(now + 12000);
+        expect(await ask('load')).toMatchObject({ error: WAIT });
+        nowSpy.mockReturnValue(now + 25000);
+        expect(await ask('load')).toMatchObject({ error: WAIT });
+        expect(waits).toEqual([20000, 8000]);
+
+        // Out of time, but the new model is there by now
+        model.release();
+        await model.settled();
+        model.asked();
+        expect(await ask('load')).not.toHaveProperty('error');
+        expect(model.asked()).toEqual(['B']);
+      } finally {
+        setTimeoutSpy.mockRestore();
+        nowSpy.mockRestore();
+        model.release();
+        model.api.dispose();
+      }
+    });
+
     test.each(['load', 'meta'])('%s gets past two changes shortly after each other, not three', async (method) => {
       for (const [changes, expected] of [[2, ['A', 'B', 'C']], [3, ['A', 'B', 'C']]] as const) {
         const versions = ['B', 'C', 'D'].slice(0, changes);

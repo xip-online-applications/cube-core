@@ -75,26 +75,50 @@ export function withoutCubeMarkers(chunk: Buffer): Buffer {
 
 const NEWER_MODEL_ROUNDS = 2;
 
+/** How long a request waits for newer models in all, so that it ends before a proxy gives up on it. */
+const NEWER_MODEL_WAIT_MS = 20 * 1000;
+
+/** Per request, by its context: one request can ask the option many times. */
+const waitDeadlines = new WeakMap<object, number>();
+
+/** What is left of the time that the request of this context may wait. The first call starts it. */
+function waitTimeLeft(context: object): number {
+  const now = Date.now();
+  const deadline = waitDeadlines.get(context) ?? now + NEWER_MODEL_WAIT_MS;
+  waitDeadlines.set(context, deadline);
+  return Math.max(deadline - now, 0);
+}
+
 /** Whether an error is the "Continue wait" that the `checkCubeAccess` option may reject with. */
 const isContinueWait = (e: any) => [e?.error, e?.message].includes('Continue wait');
 
 /**
  * Runs `check` on the models that `pin` gives, and again on newer ones when the option has no answer
  * for these yet. All of `check` runs again, as the option must judge the model that will answer.
+ *
+ * @param check with several models, adds those without an answer to `unanswered`: only these are
+ * waited for. When it adds none, all are.
  */
-export async function checkOnNewestModel<M extends { waitForNewerModel: () => Promise<boolean> }, T>(
+export async function checkOnNewestModel<M extends { waitForNewerModel: (timeoutMs: number) => Promise<boolean> }, T>(
+  context: object,
   pin: () => Promise<M[]>,
-  check: (models: M[]) => Promise<T>
+  check: (models: M[], unanswered: Set<M>) => Promise<T>
 ): Promise<T> {
   for (let round = 0; ; round += 1) {
     const models = await pin();
+    const unanswered = new Set<M>();
 
     try {
-      return await check(models);
+      return await check(models, unanswered);
     } catch (e) {
-      const isNewer = round < NEWER_MODEL_ROUNDS && isContinueWait(e) &&
-        (await Promise.all(models.map(model => model.waitForNewerModel()))).includes(true);
-      if (!isNewer) {
+      if (round >= NEWER_MODEL_ROUNDS || !isContinueWait(e)) {
+        throw e;
+      }
+
+      const timeoutMs = waitTimeLeft(context);
+      const waitFor = unanswered.size ? [...unanswered] : models;
+      const isNewer = await Promise.all(waitFor.map(model => model.waitForNewerModel(timeoutMs)));
+      if (!isNewer.includes(true)) {
         throw e;
       }
     }

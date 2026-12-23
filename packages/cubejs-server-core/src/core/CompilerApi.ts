@@ -83,9 +83,6 @@ export interface CompilerApiOptions {
   allowNodeRequire?: boolean;
 }
 
-/** How long a request waits for a newer model that `checkCubeAccess` has an answer for. */
-const NEWER_MODEL_WAIT_MS = 20 * 1000;
-
 export interface GetSqlOptions {
   includeDebugInfo?: boolean;
   exportAnnotatedSql?: boolean;
@@ -371,36 +368,39 @@ export class CompilerApi {
   public async pinModel(options: { requestId?: string } = {}): Promise<{
     compilerApi: CompilerApi,
     modelVersion?: string,
-    waitForNewerModel: () => Promise<boolean>,
+    waitForNewerModel: (timeoutMs: number) => Promise<boolean>,
   }> {
     const compilers = await this.getCompilers(options);
     const compilerApi: CompilerApi = Object.create(this, { getCompilers: { value: async () => compilers } });
     return {
       compilerApi,
       modelVersion: this.modelVersions.get(compilers),
-      waitForNewerModel: () => this.waitForNewerModel(compilers),
+      waitForNewerModel: (timeoutMs) => this.waitForNewerModel(compilers, timeoutMs),
     };
   }
 
   /**
    * Waits until a newer model than `compilers` serves, if one is being compiled. False when there
-   * is none, it doesn't compile or takes too long.
+   * is none, it doesn't compile or takes longer than `timeoutMs`.
    */
-  protected async waitForNewerModel(compilers: Compilers): Promise<boolean> {
-    const newerModel = async () => {
+  protected async waitForNewerModel(compilers: Compilers, timeoutMs: number): Promise<boolean> {
+    const compile = async () => {
       // Also starts the compile when the version changed since `compilers` was taken
       if (await this.getCompilers() === compilers) {
         await this.pendingCompilers;
       }
     };
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<void>(resolve => {
-      timer = setTimeout(resolve, NEWER_MODEL_WAIT_MS);
-    });
 
-    // A failed compile is logged where it runs
-    await Promise.race([newerModel().catch((): void => undefined), timeout]);
-    clearTimeout(timer);
+    if (timeoutMs > 0) {
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<void>(resolve => {
+        timer = setTimeout(resolve, timeoutMs);
+      });
+
+      // A failed compile is logged where it runs
+      await Promise.race([compile().catch((): void => undefined), timeout]);
+      clearTimeout(timer);
+    }
 
     return this.compilersReady && await this.compilers !== compilers;
   }
@@ -841,9 +841,10 @@ export class CompilerApi {
     options?: { requestId?: string }
   ): Promise<{ compilers: Compilers, access: Awaited<ReturnType<CompilerApi['metaAccess']>> }> {
     return checkOnNewestModel(
+      context,
       async () => {
         const compilers = await this.getCompilers(options);
-        return [{ compilers, waitForNewerModel: () => this.waitForNewerModel(compilers) }];
+        return [{ compilers, waitForNewerModel: (timeoutMs) => this.waitForNewerModel(compilers, timeoutMs) }];
       },
       async ([{ compilers }]) => ({ compilers, access: await this.metaAccess(compilers, context) })
     );

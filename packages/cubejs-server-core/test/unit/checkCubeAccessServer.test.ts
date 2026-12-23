@@ -660,6 +660,32 @@ describe('checkCubeAccess with a server', () => {
       expect(versionsAsked()).toContain(version);
     });
 
+    test('jobs do not wait for a tenant whose model is answered', async () => {
+      await settled({ tenant: 'two' });
+      await change({ tenant: 'one' });
+      const two = { securityContext: { tenant: 'two' } };
+      const apiOf = (tenant: string) => core.getCompilerApi({ securityContext: { tenant } });
+      await (await apiOf('one')).getCompilers();
+      await tick();
+      const releaseOne = release;
+      gate = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      models.set('two', { ...modelOf(two), version: `slow of ${modelOf(two).version}` });
+      await (await apiOf('two')).getCompilers();
+      await tick();
+      expect(compiles).toHaveLength(2);
+      const selector = {
+        contexts: ['one', 'two'].map(tenant => ({ securityContext: { tenant } })), timezones: ['UTC'], preAggregations: ['orders.plain'],
+      };
+      const answer = jobs({ action: 'post', selector }, { tenant: 'two' });
+      await tick();
+      releaseOne();
+
+      expect((await answer).status).toBe(200);
+      expect((await apiOf('two')).pendingCompilers).toBeDefined();
+    });
+
     test('jobs that are refused for one tenant do not wait for another', async () => {
       await settled({ tenant: 'two' });
       const { old } = await change({ tenant: 'one' });
