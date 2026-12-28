@@ -80,7 +80,8 @@ export class BaseMeasure {
       resultMeasureType = newMeasureType;
     }
 
-    const resultFilters = source.filters ?? [];
+    // A copy: the source measure is part of the data model, which all queries share
+    const resultFilters = [...(source.filters ?? [])];
 
     if (addFilters.length > 0) {
       switch (resultMeasureType) {

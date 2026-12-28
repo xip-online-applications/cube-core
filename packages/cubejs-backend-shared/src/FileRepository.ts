@@ -8,9 +8,19 @@ export interface FileContent {
   isModule?: boolean;
 }
 
+export interface VersionedFiles {
+  files: FileContent[];
+  version?: string;
+}
+
 export interface SchemaFileRepository {
   localPath: () => string;
   dataSchemaFiles: (includeDependencies?: boolean) => Promise<FileContent[]>;
+  /**
+   * The same files with their version, read as one. Used instead of `dataSchemaFiles` to compile
+   * the data model when the `checkCubeAccess` option is set, which gets the version.
+   */
+  versionedDataSchemaFiles?: () => Promise<VersionedFiles>;
 }
 
 export class FileRepository implements SchemaFileRepository {

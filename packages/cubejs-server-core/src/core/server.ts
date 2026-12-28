@@ -549,6 +549,7 @@ export class CubejsServerCore {
         checkAuth: this.options.checkAuth,
         queryRewrite:
           this.options.queryRewrite || this.options.queryTransformer,
+        checkCubeAccess: this.options.checkCubeAccess,
         extendContext: this.options.extendContext,
         playgroundAuthSecret: getEnv('playgroundAuthSecret'),
         apiSecrets: this.options.apiSecrets,
@@ -609,6 +610,7 @@ export class CubejsServerCore {
           externalDialectClass: this.options.externalDialectFactory && this.options.externalDialectFactory(context),
           schemaVersion: currentSchemaVersion,
           contextToGroups: this.options.contextToGroups,
+          checkCubeAccess: this.options.checkCubeAccess,
           preAggregationsSchema: await this.preAggregationsSchema(context),
           context,
           allowJsDuplicatePropsInSchema: this.options.allowJsDuplicatePropsInSchema,
@@ -921,6 +923,7 @@ export class CubejsServerCore {
     return {
       schemaVersion: options.schemaVersion || this.options.schemaVersion,
       contextToGroups: this.options.contextToGroups,
+      checkCubeAccess: this.options.checkCubeAccess,
       devServer: this.options.devServer,
       logger: this.logger,
       externalDbType: options.externalDbType,

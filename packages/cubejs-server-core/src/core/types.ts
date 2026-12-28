@@ -2,6 +2,7 @@ import { Required, SchemaFileRepository, LoggerFn, LoggerFnParams } from '@cubej
 import {
   CanSwitchSQLUserFn,
   CheckAuthFn,
+  CheckCubeAccessFn,
   CheckSQLAuthFn,
   ContextToApiScopesFn,
   ExtendContextFn,
@@ -229,6 +230,7 @@ export interface CreateOptions {
   // @deprecated Please use queryRewrite
   queryTransformer?: QueryRewriteFn;
   queryRewrite?: QueryRewriteFn;
+  checkCubeAccess?: CheckCubeAccessFn;
   preAggregationsSchema?: string | PreAggregationsSchemaFn;
   schemaVersion?: (context: RequestContext) => string | Promise<string>;
   extendContext?: ExtendContextFn;

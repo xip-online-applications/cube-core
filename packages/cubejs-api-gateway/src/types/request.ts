@@ -25,6 +25,8 @@ interface RequestContext {
   appName?: string,
   protocol?: string,
   apiType?: string,
+  /** Set by the SQL API server: the Postgres connection or `/v1/cubesql` */
+  sqlApi?: boolean,
 }
 
 /**
@@ -70,6 +72,32 @@ interface Request extends ExpressRequest {
  */
 type QueryRewriteFn =
   (query: Query, context: RequestContext) => Promise<Query>;
+
+type CubeAccessRefusal = { cubes: string[]; code: string; message: string };
+
+type CheckCubeAccessOptions = {
+  /** The Postgres connection or /v1/cubesql. */
+  sqlApi: boolean;
+  /** Of the compiled model `cubes` were collected from, as the repository gave it with the files. */
+  modelVersion?: string;
+  /**
+   * Set when `modelVersion` is the one that SQL was planned with before this question, which may be
+   * the running one as well. Waiting for a newer model doesn't help then, as the SQL keeps its version.
+   * Waiting for rules of the option's own can, in the option itself or by rejecting with "Continue wait".
+   * Also while a query is planned that takes in such SQL, as a join with a subquery does.
+   */
+  isPlannedSql?: boolean;
+};
+
+/**
+ * All of `cubes` the caller may not use, or null. `cubes` holds every cube a request touches, and
+ * for metadata every cube and view of the model: the refused ones are left out of it.
+ * The client gets `message` and `code`, the refused cubes are only logged. Cubes of several models
+ * are asked about in one call per version, and SQL that was planned before in calls of its own.
+ * Rejecting with "Continue wait" makes the request wait for a newer model that is being compiled.
+ */
+type CheckCubeAccessFn =
+  (cubes: string[], context: RequestContext, options: CheckCubeAccessOptions) => Promise<CubeAccessRefusal | null>;
 
 /**
  * Function that should provides a logic for extracting security
@@ -265,6 +293,9 @@ export type {
   Request,
   SqlApiRequest,
   QueryRewriteFn,
+  CubeAccessRefusal,
+  CheckCubeAccessFn,
+  CheckCubeAccessOptions,
   SecurityContextExtractorFn,
   ExtendContextFn,
   ResponseResultFn,

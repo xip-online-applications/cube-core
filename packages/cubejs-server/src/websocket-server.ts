@@ -27,6 +27,9 @@ export interface WebSocketServerOptions {
 export class WebSocketServer {
   protected subscriptionsTimer: CancelableInterval | null = null;
 
+  // Ticks whose re-runs haven't all ended, for `close`
+  protected readonly runningTicks = new Set<Promise<void>>();
+
   protected keepAlive: WebSocketKeepAlive | null = null;
 
   protected wsServer: WebSocket.Server | null = null;
@@ -134,16 +137,20 @@ export class WebSocketServer {
     const processSubscriptionsInterval = this.options.processSubscriptionsInterval || 5 * 1000;
 
     this.subscriptionsTimer = createCancelableInterval(
-      async () => {
-        await this.subscriptionServer!.processSubscriptions();
-      },
-      {
-        interval: processSubscriptionsInterval,
-        onDuplicatedExecution: (intervalId) => this.serverCore.logger('WebSocket Server Interval Error', {
-          error: `Previous interval #${intervalId} was not finished with ${processSubscriptionsInterval} interval`
-        }),
-      }
+      async () => this.startTick(),
+      { interval: processSubscriptionsInterval }
     );
+  }
+
+  /**
+   * Doesn't wait for the re-runs: a slow one would hold up the next tick, and with it the
+   * subscriptions of all tenants. The next tick skips those that still run.
+   */
+  protected startTick() {
+    const tick: Promise<void> = this.subscriptionServer!.processSubscriptions()
+      .catch((e: any) => this.serverCore.logger('WebSocket Server Interval Error', { error: e?.stack || String(e) }))
+      .finally(() => this.runningTicks.delete(tick));
+    this.runningTicks.add(tick);
   }
 
   protected async serializeMessage(message: any): Promise<string> {
@@ -168,6 +175,7 @@ export class WebSocketServer {
   public async close() {
     if (this.subscriptionsTimer) {
       await this.subscriptionsTimer.cancel();
+      await Promise.all(this.runningTicks);
     }
 
     this.keepAlive?.close();

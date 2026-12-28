@@ -7,6 +7,7 @@
 
 import {
   QueryRewriteFn,
+  CheckCubeAccessFn,
   ExtendContextFn,
 } from './request';
 import {
@@ -67,6 +68,8 @@ interface ApiGatewayOptions {
   jwt?: JWTOptions;
   requestLoggerMiddleware?: RequestLoggerMiddlewareFn;
   queryRewrite?: QueryRewriteFn;
+  /** Refuses a request that touches a cube the caller may not use, before anything runs */
+  checkCubeAccess?: CheckCubeAccessFn;
   subscriptionStore?: any;
   /** Resolved by server-core from CreateOptions.devServer; defaults to CUBEJS_DEV_MODE */
   devServer?: boolean;

@@ -2091,6 +2091,7 @@ describe('API Gateway', () => {
           getPreAggregationQueueStates: jest.fn(async () => []),
           isPartitionExist: jest.fn(async () => [false, 'missing_partition']),
         };
+        apiGateway.options = {};
         apiGateway.refreshScheduler = () => ({
           getCachedBuildJobs: async () => [{ job, token: 'job-token' }],
         });

@@ -1,5 +1,5 @@
 import Joi from 'joi';
-import { canonicalTimezone } from '@cubejs-backend/shared';
+import { canonicalTimezone, getEnv } from '@cubejs-backend/shared';
 import DriverDependencies from './DriverDependencies';
 
 const timezoneSchema = Joi.string().custom((value, helpers) => {
@@ -96,6 +96,7 @@ const schemaOptions = Joi.object().keys({
   jwt: jwtOptions,
   queryTransformer: Joi.func(),
   queryRewrite: Joi.func(),
+  checkCubeAccess: Joi.func(),
   preAggregationsSchema: Joi.alternatives().try(
     Joi.string(),
     Joi.func()
@@ -167,6 +168,13 @@ export function validateOptions<T>(options: T): T {
   const { error, value } = schemaOptions.validate(options, { abortEarly: false });
   if (error) {
     throw new Error(`Invalid cube-server-core options: ${error.message || error.toString()}`);
+  }
+
+  // Which cubes a query reads is only sure with the Tesseract planner
+  if ((value as any)?.checkCubeAccess && !getEnv('nativeSqlPlanner')) {
+    throw new Error(
+      'Invalid cube-server-core options: "checkCubeAccess" needs the Tesseract SQL planner, remove CUBEJS_TESSERACT_SQL_PLANNER=false'
+    );
   }
 
   return value;
